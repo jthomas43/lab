@@ -1,0 +1,943 @@
+#!/usr/bin/python3
+"""lab: inventory and remote execution for the network test lab.
+
+Every device runs lab-agent, which keeps an encrypted connection to the lab
+server on this machine. `lab` talks to the server through its unix socket.
+
+A test is a program that holds a connection to the server for as long as it
+runs: see lib/labclient.py, and tests/ for examples. Taking the devices,
+running commands on them and cleaning up afterwards all happen on that
+connection, so a test that dies in any way frees its devices.
+
+`lab exec`, `lab push` and `lab pull` are for use by hand. On their own they
+are each a test of one command. With LAB_TEST_ID set they act inside that
+running test instead, on a device it holds.
+
+Environment:
+  LAB_DB          path to the SQLite database (default: lab.db next to bin/)
+  LAB_SOCKET      the lab server's unix socket (default: lab.sock next to bin/)
+  LAB_RESULTS_DIR where test directories are created (default: results/ next to bin/)
+  LAB_TEST_ID     a running test to act inside; set by labclient for the commands a test runs
+  LAB_HOLDER      name recorded as the holder of a test (default: $USER)
+  LAB_REFLECTORS  reflectors for `lab network probe`, as IP:PORT separated by commas
+
+Exit codes: 0 ok, 1 error, 2 usage, 3 devices already in use.
+`lab exec` otherwise exits with the command's status: 124 if it timed out,
+255 if the device was lost.
+"""
+
+import argparse
+import contextlib
+import json
+import os
+import re
+import secrets
+import shlex
+import signal
+import sqlite3
+import sys
+import threading
+import time
+
+SELF = os.path.realpath(__file__)
+ROOT = os.path.dirname(os.path.dirname(SELF))
+sys.path.insert(0, os.path.join(ROOT, "lib"))
+
+import labclient  # noqa: E402
+from labclient import EXIT_CONFLICT, LabError, db_path  # noqa: E402
+
+SCHEMA_VERSION = 5
+
+DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+class Interrupted(Exception):
+    """Raised in the main thread when a termination signal arrives."""
+
+    def __init__(self, signum):
+        self.signum = signum
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def open_db():
+    path = db_path()
+    if not os.path.exists(path):
+        raise LabError(f"database not found: {path}")
+    db = sqlite3.connect(path, timeout=10, isolation_level=None)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys = ON")
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version != SCHEMA_VERSION:
+        hint = ": run `lab migrate`" if version < SCHEMA_VERSION else ""
+        raise LabError(
+            f"{path} is at schema version {version}, this tool expects {SCHEMA_VERSION}{hint}"
+        )
+    return db
+
+
+def fmt_duration(ms):
+    s = max(0, ms // 1000)
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m"
+    if s < 86400:
+        return f"{s // 3600}h"
+    return f"{s // 86400}d"
+
+
+def print_table(headers, rows):
+    widths = [max(len(str(c)) for c in col) for col in zip(headers, *rows)]
+    for row in [headers] + rows:
+        print("  ".join(str(c).ljust(w) for c, w in zip(row, widths)).rstrip())
+
+
+def warn(message):
+    print(f"lab: {message}", file=sys.stderr)
+
+
+def raise_interrupted(signum, frame):
+    raise Interrupted(signum)
+
+
+def set_signals(handler):
+    for sig in SIGNALS:
+        signal.signal(sig, handler)
+
+
+# -- lab device ----------------------------------------------------------------
+
+
+def load_devices(db, group=None):
+    if group is not None:
+        if not db.execute("SELECT 1 FROM grp WHERE name = ?", (group,)).fetchone():
+            raise LabError(f"no such group: {group}")
+        rows = db.execute(
+            """SELECT d.* FROM device d
+               JOIN device_group dg ON dg.device_id = d.id
+               JOIN grp g ON g.id = dg.group_id
+               WHERE g.name = ? ORDER BY d.id""",
+            (group,),
+        ).fetchall()
+    else:
+        rows = db.execute("SELECT * FROM device ORDER BY id").fetchall()
+
+    devices = {r["id"]: dict(r, networks=[], groups=[]) for r in rows}
+
+    for r in db.execute(
+        """SELECT device_id, network_id AS id, iface, local_addr, public_addr, firewall, observed_at
+           FROM device_network ORDER BY network_id"""
+    ):
+        if r["device_id"] in devices:
+            network = dict(r)
+            devices[network.pop("device_id")]["networks"].append(network)
+
+    for r in db.execute(
+        """SELECT dg.device_id, g.name FROM device_group dg
+           JOIN grp g ON g.id = dg.group_id ORDER BY g.name"""
+    ):
+        if r["device_id"] in devices:
+            devices[r["device_id"]]["groups"].append(r["name"])
+
+    return list(devices.values())
+
+
+def add_live_state(db, devices):
+    """Fill in what only the server knows: whether each device's agent is
+    connected, and which test holds it. Returns the connected agents."""
+    try:
+        agents = labclient.agents()
+    except LabError as e:
+        warn(e)
+        agents = {}
+    seen = now_ms()
+    for d in devices:
+        agent = d["agent"] = agents.get(d["id"])
+        d["online"] = agent is not None
+        d["test"] = None
+        if agent is None:
+            continue
+        # The agent says what it runs on each time it connects.
+        d["last_seen_at"] = seen
+        d["os"], d["arch"] = agent["os"] or d["os"], agent["arch"] or d["arch"]
+        if agent["test_id"]:
+            row = db.execute("SELECT holder FROM test WHERE id = ?", (agent["test_id"],)).fetchone()
+            d["test"] = {"id": agent["test_id"], "holder": row["holder"] if row else None}
+    # Only hints for the next listing, so never fail this one over them.
+    try:
+        db.executemany(
+            "UPDATE device SET last_seen_at = ?, os = ?, arch = ? WHERE id = ?",
+            [(seen, d["os"], d["arch"], d["id"]) for d in devices if d["online"]],
+        )
+    except sqlite3.Error:
+        pass
+    return agents
+
+
+def cmd_devices(args):
+    db = open_db()
+    devices = load_devices(db, args.group)
+    agents = add_live_state(db, devices)
+
+    if args.json:
+        json.dump(devices, sys.stdout, indent=2)
+        print()
+        return 0
+
+    if not devices:
+        print("no devices", file=sys.stderr)
+
+    now = now_ms()
+    rows = []
+    for d in devices:
+        agent, test = d["agent"], d["test"]
+        if agent:
+            state = f"online ({fmt_duration(agent['connected_s'] * 1000)})"
+        elif d["last_seen_at"]:
+            state = f"offline ({fmt_duration(now - d['last_seen_at'])} ago)"
+        else:
+            state = "offline (never seen)"
+        rows.append(
+            [
+                d["id"],
+                d["kind"],
+                "/".join(x for x in (d["os"], d["arch"]) if x) or "-",
+                d["location"] or "-",
+                ",".join(n["id"] for n in d["networks"]) or "-",
+                ",".join(d["groups"]) or "-",
+                state,
+                (agent and agent["version"]) or "-",
+                f"{test['holder'] or '?'} (test {test['id']})" if test else "-",
+            ]
+        )
+    if rows:
+        print_table(["ID", "KIND", "OS/ARCH", "LOCATION", "NETWORKS", "GROUPS", "STATE", "AGENT", "HELD BY"], rows)
+    return 0
+
+
+DEVICE_KINDS = ["vps", "desktop", "laptop", "phone", "other"]
+NETWORK_KINDS = ["fibre", "cable", "dsl", "cellular", "datacenter", "other"]
+
+
+def cmd_device_add(args):
+    if not DEVICE_ID_RE.match(args.id) or len(args.id) > 64:
+        raise LabError(f"bad device id: {args.id!r} (letters, digits, . _ - only, at most 64)", 2)
+    networks = list(dict.fromkeys(args.network or []))
+    groups = list(dict.fromkeys(args.group or []))
+    if args.iface and len(networks) != 1:
+        raise LabError("--iface names the interface for one network: give exactly one --network", 2)
+
+    db = open_db()
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if db.execute("SELECT 1 FROM device WHERE id = ?", (args.id,)).fetchone():
+            raise LabError(f"device {args.id} already exists")
+        for n in networks:
+            if not db.execute("SELECT 1 FROM network WHERE id = ?", (n,)).fetchone():
+                raise LabError(f"no such network: {n} (create it with `lab network add {n} --kind KIND`)")
+        db.execute(
+            "INSERT INTO device (id, kind, location, notes) VALUES (?, ?, ?, ?)",
+            (args.id, args.kind, args.location, args.notes),
+        )
+        for n in networks:
+            db.execute(
+                "INSERT INTO device_network (device_id, network_id, iface) VALUES (?, ?, ?)",
+                (args.id, n, args.iface),
+            )
+        for g in groups:
+            db.execute("INSERT OR IGNORE INTO grp (name) VALUES (?)", (g,))
+            db.execute(
+                "INSERT INTO device_group (device_id, group_id) SELECT ?, id FROM grp WHERE name = ?",
+                (args.id, g),
+            )
+        key = new_key(db, args.id)
+        db.execute("COMMIT")
+    except BaseException:
+        db.execute("ROLLBACK")
+        raise
+
+    # The key alone on stdout, so it can be redirected into a file.
+    print(key)
+    print(f"added {args.id} ({args.kind})" + (f" on {', '.join(networks)}" if networks else ""), file=sys.stderr)
+    if not networks:
+        warn(f"{args.id} is on no network: tests using the same uplink will not be kept apart")
+    key_hint(args.id)
+    return 0
+
+
+def new_key(db, device_id):
+    """Give a device a new key, in place of any it had. Inside a transaction."""
+    key = secrets.token_hex(32)
+    db.execute(
+        "INSERT OR REPLACE INTO identity (id, key, created_at) VALUES (?, ?, ?)",
+        (device_id, key, now_ms()),
+    )
+    return key
+
+
+def key_hint(device_id):
+    warn(
+        f"that is {device_id}'s key, shown this once: put it in a file on {device_id} that only "
+        f"its user can read, then run: lab-agent connect --id {device_id} --server ADDRESS:PORT --key FILE"
+    )
+
+
+def cmd_device_rekey(args):
+    db = open_db()
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if not db.execute("SELECT 1 FROM device WHERE id = ?", (args.device,)).fetchone():
+            raise LabError(f"no such device: {args.device}")
+        old = db.execute("SELECT 1 FROM identity WHERE id = ?", (args.device,)).fetchone()
+        key = new_key(db, args.device)
+        db.execute("COMMIT")
+    except BaseException:
+        db.execute("ROLLBACK")
+        raise
+    print(key)
+    key_hint(args.device)
+    if old:
+        warn(f"the old key for {args.device} no longer works; a connection made with it stays up until it closes")
+    return 0
+
+
+def cmd_device_rm(args):
+    db = open_db()
+    if not db.execute("SELECT 1 FROM device WHERE id = ?", (args.device,)).fetchone():
+        raise LabError(f"no such device: {args.device}")
+    agent = labclient.agents().get(args.device)
+    if agent and agent["test_id"]:
+        raise LabError(f"{args.device} is in use by test {agent['test_id']}: end the test first", EXIT_CONFLICT)
+    # Its network and group memberships go with it; past tests keep its id.
+    # So does its key: the agent can no longer connect.
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        db.execute("DELETE FROM device WHERE id = ?", (args.device,))
+        db.execute("DELETE FROM identity WHERE id = ?", (args.device,))
+        db.execute("COMMIT")
+    except BaseException:
+        db.execute("ROLLBACK")
+        raise
+    print(f"removed {args.device}")
+    if agent:
+        warn(f"{args.device}'s agent is still connected: stop it on the device")
+    return 0
+
+
+# -- lab network ---------------------------------------------------------------
+
+
+def cmd_network_add(args):
+    if not DEVICE_ID_RE.match(args.id):
+        raise LabError(f"bad network id: {args.id!r} (letters, digits, . _ - only)", 2)
+    db = open_db()
+    try:
+        db.execute(
+            "INSERT INTO network (id, name, kind, isp, location, notes) VALUES (?, ?, ?, ?, ?, ?)",
+            (args.id, args.name or args.id, args.kind, args.isp, args.location, args.notes),
+        )
+    except sqlite3.IntegrityError:
+        raise LabError(f"network {args.id} already exists")
+    print(f"added network {args.id} ({args.kind})")
+    return 0
+
+
+def cmd_network_list(args):
+    db = open_db()
+    networks = [dict(r, devices=[]) for r in db.execute("SELECT * FROM network ORDER BY id")]
+    by_id = {n["id"]: n for n in networks}
+    for r in db.execute("SELECT network_id, device_id FROM device_network ORDER BY device_id"):
+        by_id[r["network_id"]]["devices"].append(r["device_id"])
+    if args.json:
+        json.dump(networks, sys.stdout, indent=2)
+        print()
+        return 0
+    if not networks:
+        print("no networks", file=sys.stderr)
+        return 0
+    print_table(
+        ["ID", "NAME", "KIND", "ISP", "LOCATION", "DEVICES"],
+        [
+            [n["id"], n["name"], n["kind"], n["isp"] or "-", n["location"] or "-", ",".join(n["devices"]) or "-"]
+            for n in networks
+        ],
+    )
+    return 0
+
+
+# -- lab test ------------------------------------------------------------------
+
+
+def cmd_test_list(args):
+    db = open_db()
+    where, params = "", []
+    if args.device:
+        where = """WHERE t.id IN (SELECT test_id FROM test_resource
+                                  WHERE kind = 'device' AND resource_id = ?)"""
+        params.append(args.device)
+    rows = db.execute(f"SELECT t.* FROM test t {where} ORDER BY t.id DESC LIMIT ?", params + [args.limit]).fetchall()
+
+    now = now_ms()
+    tests = []
+    for r in rows:
+        t = dict(r)
+        t["meta"] = json.loads(t["meta"])
+        t["devices"], t["networks"] = [], []
+        for res in db.execute(
+            "SELECT kind, resource_id FROM test_resource WHERE test_id = ? ORDER BY resource_id",
+            (t["id"],),
+        ):
+            t[res["kind"] + "s"].append(res["resource_id"])
+        tests.append(t)
+
+    if args.json:
+        json.dump(tests, sys.stdout, indent=2)
+        print()
+        return 0
+    if not tests:
+        print("no tests", file=sys.stderr)
+        return 0
+    table = []
+    for t in tests:
+        table.append(
+            [
+                t["id"],
+                t["type"],
+                t["holder"],
+                t["status"],
+                time.strftime("%Y-%m-%d %H:%M", time.localtime(t["started_at"] / 1000)),
+                fmt_duration((t["ended_at"] or now) - t["started_at"]),
+                ",".join(t["devices"]) or "-",
+                ",".join(t["networks"]) or "-",
+            ]
+        )
+    print_table(["ID", "TYPE", "HOLDER", "STATUS", "STARTED", "TOOK", "DEVICES", "NETWORKS"], table)
+    return 0
+
+
+# -- lab exec / push / pull ------------------------------------------------------
+
+
+class Inside:
+    """The running test named by LAB_TEST_ID, for one command on one of its devices."""
+
+    def __init__(self, test_id):
+        self.id, self.lost = test_id, []
+        row = open_db().execute("SELECT dir FROM test WHERE id = ?", (test_id,)).fetchone()
+        self.dir = row["dir"] if row else None
+
+    def check(self):
+        pass
+
+    def spawn(self, device, command, stdout=None, stderr=None):
+        return labclient.Exec(self.id, device, command, stdout, stderr)
+
+    run = labclient.Test.run
+    push = labclient.Test.push
+    pull = labclient.Test.pull
+
+
+@contextlib.contextmanager
+def device_test(device_id, test_type):
+    """The test a single-device command acts under.
+
+    With LAB_TEST_ID set that is the named test, which must hold the device.
+    Otherwise the device and its networks are taken for just this command: a
+    test of type `test_type`, ended on the way out.
+    """
+    inside = os.environ.get("LAB_TEST_ID")
+    if inside:
+        if not inside.isdigit():
+            raise LabError(f"bad LAB_TEST_ID: {inside!r}", 2)
+        yield Inside(int(inside))
+        return
+    if not open_db().execute("SELECT 1 FROM device WHERE id = ?", (device_id,)).fetchone():
+        raise LabError(f"no such device: {device_id}")
+    test = labclient.Test([device_id], test_type)
+    set_signals(raise_interrupted)  # so a kill still ends the test properly
+    status = "failed"
+    try:
+        yield test
+        status = getattr(test, "status", "done")  # the body may say how it went
+    except (Interrupted, KeyboardInterrupt):
+        status = "aborted"
+        raise
+    finally:
+        set_signals(signal.SIG_IGN)
+        test.end(status)
+        with contextlib.suppress(OSError):
+            os.rmdir(test.dir)  # unless something was left in it
+        if not os.path.isdir(test.dir):
+            with contextlib.suppress(sqlite3.Error, LabError):
+                open_db().execute("UPDATE test SET dir = NULL WHERE id = ?", (test.id,))
+
+
+def forward_stdin(command):
+    """Pass this process's stdin to a running command, to its end."""
+    try:
+        while True:
+            data = os.read(0, labclient.DATA_MAX)
+            if not data:
+                break
+            command.send_input(data)
+    except OSError:
+        pass
+    command.close_input()
+
+
+def cmd_exec(args):
+    if not args.rest:
+        raise LabError("nothing to run: usage: lab exec DEVICE [--timeout SECONDS] -- COMMAND...", 2)
+    with device_test(args.device, "exec") as test:
+        # Like ssh: the words are joined with spaces and run by sh on the device.
+        command = test.spawn(args.device, " ".join(args.rest), stdout=sys.stdout, stderr=sys.stderr)
+        threading.Thread(target=forward_stdin, args=(command,), daemon=True).start()
+        try:
+            code = command.wait(args.timeout)
+        except BaseException:
+            command.kill()
+            raise
+        if code is None:
+            command.kill()
+            warn(f"timed out after {args.timeout:g}s on {args.device}")
+            test.status = "aborted"
+            return labclient.EXIT_TIMEOUT
+        if command.error:
+            warn(f"{args.device}: {command.error}")
+        if code != 0:
+            test.status = "failed"
+    return code
+
+
+def cmd_push(args):
+    if not os.path.exists(args.local):
+        raise LabError(f"no such file or directory: {args.local}")
+    with device_test(args.device, "push") as test:
+        test.push(args.device, args.local, args.remote)
+    return 0
+
+
+def cmd_pull(args):
+    with device_test(args.device, "pull") as test:
+        local = args.local
+        if local is None:
+            if not test.dir:
+                raise LabError("this test has no directory: say where to put the file")
+            local = os.path.join(test.dir, args.device)
+            os.makedirs(local, exist_ok=True)
+        try:
+            path = test.pull(args.device, args.remote, local)
+        except LabError:
+            if args.local is None:
+                with contextlib.suppress(OSError):
+                    os.rmdir(local)  # nothing arrived: do not leave an empty directory
+            raise
+    if args.local is None:
+        print(path)
+    return 0
+
+
+# -- lab net ---------------------------------------------------------------------
+
+
+def agent_output(device_id, argv):
+    """Have the device's agent run one of its own commands. Returns (exit status, stdout)."""
+    with device_test(device_id, "probe") as test:
+        code, out = test.run(device_id, ["lab-agent"] + argv, timeout=60)
+    return code, out.decode(errors="replace")
+
+
+REFLECTOR_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$")
+
+
+def cmd_net_probe(args):
+    reflectors = args.reflector or re.split(r"[,\s]+", os.environ.get("LAB_REFLECTORS", "").strip())
+    reflectors = [r for r in reflectors if r]
+    if not reflectors:
+        raise LabError("no reflectors: pass --reflector IP:PORT or set LAB_REFLECTORS")
+    for r in reflectors:
+        if not REFLECTOR_RE.match(r):
+            raise LabError(f"bad reflector {r!r}: want IPv4:PORT")
+
+    db = open_db()
+    rows = db.execute(
+        "SELECT network_id, iface FROM device_network WHERE device_id = ? ORDER BY network_id",
+        (args.device,),
+    ).fetchall()
+    if args.network:
+        rows = [r for r in rows if r["network_id"] == args.network]
+        if not rows:
+            raise LabError(f"{args.device} is not on network {args.network}")
+    elif len(rows) > 1:
+        names = ", ".join(r["network_id"] for r in rows)
+        raise LabError(f"{args.device} is on several networks ({names}): choose one with --network")
+    network = rows[0] if rows else None
+
+    # Only pin the interface when it matters: with one network the default
+    # route is the right one, and binding to a device can need privileges.
+    iface = args.iface or (network["iface"] if network and args.network else None)
+    command = ["probe"] + (["--iface", iface] if iface else []) + reflectors
+    code, out = agent_output(args.device, command)
+    try:
+        result = json.loads(out)
+    except ValueError:
+        raise LabError(f"probe failed on {args.device} (exit {code})")
+
+    result = {"device": args.device, "network": network["network_id"] if network else None, **result}
+    if network and result["sampled"]:
+        db.execute(
+            """UPDATE device_network SET local_addr = ?, public_addr = ?, firewall = ?, observed_at = ?
+               WHERE device_id = ? AND network_id = ?""",
+            (result["local_addr"], result["public_addr"], result["firewall"], now_ms(),
+             args.device, network["network_id"]),
+        )  # fmt: skip
+
+    if args.json:
+        json.dump(result, sys.stdout, indent=2)
+        print()
+    else:
+        print(f"device:      {args.device}" + (f" on {result['network']}" if network else ""))
+        print(f"local addr:  {result['local_addr'] or '-'}")
+        print(f"public addr: {result['public_addr'] or '-'}")
+        print(f"firewall:    {result['firewall']}")
+        print(f"reflectors:  {result['sampled']} of {result['reflectors']} answered")
+    if not result["sampled"]:
+        warn("no reflector answered: nothing recorded")
+        return 1
+    if not network:
+        warn(f"{args.device} has no network in the database: nothing recorded")
+    if len({r.split(":")[0] for r in reflectors}) < 2 and result["firewall"] == "consistent":
+        warn("all reflectors share one IP: a NAT that maps per destination address would also look consistent")
+    return 0
+
+
+# -- lab migrate -----------------------------------------------------------------
+
+
+def migration_files():
+    """Migration scripts in order. File NNN.name.sql takes the schema from version NNN to NNN + 1."""
+    directory = os.path.join(ROOT, "migrations")
+    found = {}
+    for name in os.listdir(directory):
+        m = re.fullmatch(r"(\d+)\..*\.sql", name)
+        if m:
+            found[int(m.group(1))] = os.path.join(directory, name)
+    if sorted(found) != list(range(len(found))):
+        raise LabError(f"migrations in {directory} are not numbered 000, 001, ... without gaps")
+    return [found[i] for i in range(len(found))]
+
+
+def cmd_migrate(args):
+    files = migration_files()
+    path = db_path()
+    existed = os.path.exists(path)
+    db = sqlite3.connect(path, timeout=10, isolation_level=None)
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version > len(files):
+        raise LabError(f"{path} is at version {version}, newer than the {len(files)} migrations here")
+    if version == len(files):
+        print(f"{path} is up to date (version {version})")
+        return 0
+
+    if existed and version > 0:
+        backup = f"{path}.v{version}.bak"
+        copy = sqlite3.connect(backup)
+        db.backup(copy)
+        copy.close()
+        print(f"backed up to {backup}")
+
+    for number in range(version, len(files)):
+        name = os.path.basename(files[number])
+        try:
+            with open(files[number]) as f:
+                db.executescript(f.read())
+        except sqlite3.Error as e:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise LabError(f"{name} failed, database left at version {number}: {e}")
+        after = db.execute("PRAGMA user_version").fetchone()[0]
+        if after != number + 1:
+            raise LabError(f"{name} left the schema at version {after}, expected {number + 1}")
+        print(f"applied {name}")
+    print(f"{path} is now at version {len(files)}")
+    return 0
+
+
+# -- shell completion ----------------------------------------------------------
+
+# The fish side is a fixed stub: on every Tab it hands the command line to
+# `lab _complete`, which answers from the same argparse tree that parses real
+# commands. New commands, options and devices therefore complete without
+# regenerating anything.
+FISH_STUB = """\
+# Completions for lab. Generated by `lab completions fish`; regenerate only if
+# the lab checkout moves.
+function __lab_complete
+    set -l cur (commandline -ct)
+    set -l out (%s _complete -- "$cur" (commandline -opc) 2>/dev/null)
+    if test "$out[1]" = __files__
+        __fish_complete_path "$cur"
+    else
+        printf '%%s\\n' $out
+    end
+end
+complete -c lab -f -a '(__lab_complete)'
+"""
+
+COMPLETE_FILES = ["__files__"]
+
+
+def complete_values(action, parser_words):
+    """Candidates for the value of an option or positional."""
+    if action.choices:
+        return [str(c) for c in action.choices]
+    name = action.dest.upper()
+    if name == "LOCAL":
+        return COMPLETE_FILES
+    queries = {
+        "DEVICE": "SELECT id, kind || coalesce(', ' || location, '') FROM device ORDER BY id",
+        "DEVICES": "SELECT id, kind || coalesce(', ' || location, '') FROM device ORDER BY id",
+        "GROUP": "SELECT name, 'group' FROM grp ORDER BY name",
+        "NETWORK": "SELECT id, kind || coalesce(', ' || location, '') FROM network ORDER BY id",
+        "TYPE": "SELECT DISTINCT type, 'used before' FROM test ORDER BY type",
+    }
+    if name not in queries:
+        return []
+    try:
+        rows = open_db().execute(queries[name]).fetchall()
+    except (LabError, sqlite3.Error):
+        return []
+    # A device already on the command line is not offered a second time.
+    return [f"{r[0]}\t{r[1]}" for r in rows if not (action.nargs == "+" and r[0] in parser_words)]
+
+
+def complete(parser, words, current):
+    """Completion candidates given the words before the cursor and the word under it."""
+    if "--" in words:
+        return []  # a remote command
+
+    pending = None  # option still waiting for its value
+    positionals = 0
+    seen = []
+    for word in words:
+        if pending is not None:
+            pending = None
+        elif word.startswith("-"):
+            action = parser._option_string_actions.get(word.split("=", 1)[0])
+            if action is not None and action.nargs != 0 and "=" not in word:
+                pending = action
+        else:
+            subs = next((a for a in parser._actions if isinstance(a, argparse._SubParsersAction)), None)
+            if subs is not None:
+                if word not in subs.choices:
+                    return []
+                parser, positionals, seen = subs.choices[word], 0, []
+            else:
+                positionals += 1
+                seen.append(word)
+
+    if pending is not None:
+        return complete_values(pending, seen)
+
+    if current.startswith("-"):
+        out = []
+        for action in parser._actions:
+            for opt in action.option_strings:
+                if opt.startswith("--"):
+                    out.append(f"{opt}\t{action.help or ''}")
+        return out
+
+    slots = []
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            helps = {a.dest: a.help for a in action._choices_actions}
+            return [f"{name}\t{helps[name]}" for name in action.choices if name in helps]
+        if not action.option_strings:
+            slots.append(action)
+    if not slots:
+        return []
+    # A repeating positional (DEVICE...) keeps taking words.
+    slot = slots[min(positionals, len(slots) - 1)]
+    if positionals >= len(slots) and slot.nargs not in ("+", "*"):
+        return []
+    return complete_values(slot, seen)
+
+
+def cmd_complete(args):
+    current, words = (args.rest + [""])[0], args.rest[2:]  # rest = [current, "lab", words...]
+    print("\n".join(complete(build_parser(), words, current)))
+    return 0
+
+
+def cmd_completions(args):
+    sys.stdout.write(FISH_STUB % shlex.quote(SELF))
+    return 0
+
+
+# -- entry point ---------------------------------------------------------------
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="lab",
+        description=__doc__.split("\n\n", 1)[1],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = parser.add_subparsers(dest="command", metavar="<command>", required=True)
+
+    def device_list_args(p):
+        p.add_argument("--group", metavar="NAME", help="only devices in this group")
+        p.add_argument("--json", action="store_true", help="machine-readable output")
+        p.set_defaults(func=cmd_devices)
+
+    p = sub.add_parser("device", help="list, add, rekey and remove devices")
+    dsub = p.add_subparsers(dest="device_command", metavar="<subcommand>", required=True)
+    device_list_args(dsub.add_parser("list", help="list devices, whether they are online and who holds them"))
+    d = dsub.add_parser(
+        "add",
+        help="register a device and print its key",
+        description="Register a device under the id its agent connects as, and print the "
+        "secret key it connects with. The key is printed once: only the database keeps a copy. "
+        "The device's OS and architecture are recorded when its agent connects.",
+    )
+    d.add_argument("id", metavar="ID")
+    d.add_argument("--kind", required=True, choices=DEVICE_KINDS)
+    d.add_argument("--network", action="append", metavar="ID", help="a network the device is on; repeatable")
+    d.add_argument("--iface", metavar="IF", help="the device's interface on that network")
+    d.add_argument("--location", help="where the device is")
+    d.add_argument("--group", action="append", metavar="NAME", help="group to put it in, created if new; repeatable")
+    d.add_argument("--notes", help="free text")
+    d.set_defaults(func=cmd_device_add)
+    d = dsub.add_parser(
+        "rm",
+        help="remove a device",
+        description="Remove a device with its key and its network and group memberships. Tests "
+        "it took part in stay in the history. Refused while a test holds the device.",
+    )
+    d.add_argument("device", metavar="DEVICE")
+    d.set_defaults(func=cmd_device_rm)
+    d = dsub.add_parser(
+        "rekey",
+        help="give a device a new key and print it",
+        description="Give a device a new key, for when its key is lost or may have been read. "
+        "The old key stops working at once for new connections.",
+    )
+    d.add_argument("device", metavar="DEVICE")
+    d.set_defaults(func=cmd_device_rekey)
+
+    device_list_args(sub.add_parser("devices", help="shortcut for `lab device list`"))
+
+    p = sub.add_parser("test", help="list tests")
+    tsub = p.add_subparsers(dest="test_command", metavar="<subcommand>", required=True)
+
+    t = tsub.add_parser("list", help="show recent tests, newest first")
+    t.add_argument("--device", metavar="DEVICE", help="only tests that used this device")
+    t.add_argument("--limit", type=int, default=20, metavar="N", help="how many to show (default: 20)")
+    t.add_argument("--json", action="store_true", help="machine-readable output")
+    t.set_defaults(func=cmd_test_list)
+
+    p = sub.add_parser(
+        "exec",
+        help="run a command on a device",
+        usage="lab exec DEVICE [--timeout SECONDS] -- COMMAND...",
+        description="Run COMMAND on the device with sh, in the home directory of the user its "
+        "agent runs as, passing through stdin, stdout, stderr and the exit status. The command "
+        "and everything it started are killed when this returns. On its own this is a test of "
+        "one command and takes the device for it. With LAB_TEST_ID set it runs inside that test.",
+    )
+    p.add_argument("device", metavar="DEVICE")
+    p.add_argument("--timeout", type=float, metavar="SECONDS", help="kill the command and exit 124 after this long")
+    p.set_defaults(func=cmd_exec, takes_rest=True)
+
+    p = sub.add_parser("push", help="copy a file to a device")
+    p.add_argument("device", metavar="DEVICE")
+    p.add_argument("local", metavar="LOCAL")
+    p.add_argument("remote", metavar="REMOTE")
+    p.set_defaults(func=cmd_push)
+
+    p = sub.add_parser("pull", help="copy a file back from a device")
+    p.add_argument("device", metavar="DEVICE")
+    p.add_argument("remote", metavar="REMOTE")
+    p.add_argument("local", metavar="LOCAL", nargs="?", help="default: <test dir>/<device>/")
+    p.set_defaults(func=cmd_pull)
+
+    def network_commands(p):
+        nsub = p.add_subparsers(dest="network_command", metavar="<subcommand>", required=True)
+        n = nsub.add_parser("list", help="list networks and the devices on them")
+        n.add_argument("--json", action="store_true", help="machine-readable output")
+        n.set_defaults(func=cmd_network_list)
+        n = nsub.add_parser("add", help="register a network (an uplink that devices share)")
+        n.add_argument("id", metavar="ID")
+        n.add_argument("--kind", required=True, choices=NETWORK_KINDS)
+        n.add_argument("--name", help="display name (default: the id)")
+        n.add_argument("--isp")
+        n.add_argument("--location")
+        n.add_argument("--notes", help="free text")
+        n.set_defaults(func=cmd_network_add)
+        return nsub
+
+    nsub = network_commands(sub.add_parser("network", help="list and add networks, probe a device's network"))
+    network_commands(sub.add_parser("net"))  # old name, kept working for `lab net probe`
+    n = nsub.add_parser(
+        "probe",
+        help="find a device's public address and NAT behaviour",
+        description="Run `lab-agent probe` on the device against the reflectors, print what it "
+        "found and record it against the device's network.",
+    )
+    n.add_argument("device", metavar="DEVICE")
+    n.add_argument("--network", metavar="ID", help="which of the device's networks to probe (if it has several)")
+    n.add_argument("--iface", metavar="IF", help="send from this interface (default: the network's, when --network is given)")
+    n.add_argument("--reflector", action="append", metavar="IP:PORT", help="reflector to ask; repeatable (default: $LAB_REFLECTORS)")
+    n.add_argument("--json", action="store_true", help="machine-readable output, including every sample")
+    n.set_defaults(func=cmd_net_probe)
+    sub.choices["net"]._subparsers._group_actions[0].choices["probe"] = n
+
+    p = sub.add_parser("migrate", help="create the database or bring its schema up to date")
+    p.set_defaults(func=cmd_migrate)
+
+    p = sub.add_parser("completions", help="print shell completions")
+    p.add_argument("shell", choices=["fish"])
+    p.set_defaults(func=cmd_completions)
+
+    p = sub.add_parser("_complete")  # internal: called by the completion stub
+    p.set_defaults(func=cmd_complete, takes_rest=True)
+
+    return parser
+
+
+def main():
+    # Everything after the first "--" belongs to the remote command, so keep
+    # it away from argparse.
+    argv, rest = sys.argv[1:], []
+    if "--" in argv:
+        split = argv.index("--")
+        argv, rest = argv[:split], argv[split + 1:]
+
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if rest and not getattr(args, "takes_rest", False):
+        parser.error("this command does not take arguments after --")
+    args.rest = rest
+    if getattr(args, "device", None) and not DEVICE_ID_RE.match(args.device):
+        parser.error(f"bad device id: {args.device!r}")
+
+    try:
+        return args.func(args)
+    except LabError as e:
+        warn(e)
+        return e.code
+    except sqlite3.Error as e:
+        warn(f"database error: {e}")
+        return 1
+    except Interrupted as e:
+        return 128 + e.signum
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

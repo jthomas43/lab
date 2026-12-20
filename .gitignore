@@ -1,0 +1,14 @@
+notes.txt
+run
+dummy-device
+results
+builds
+bin/reflector
+lab.db*
+lab.sock
+bin/lab-server
+build
+*.key
+src/server/build
+__pycache__
+tags
