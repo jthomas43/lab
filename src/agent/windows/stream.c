@@ -1,6 +1,6 @@
 /* The Windows side of `lab-agent stream`: see ../stream.c.
  *
- * As in run.c the command runs in a job object that goes when this process
+ * The command runs in a job object that goes when this process
  * does, so ending the stream for any reason ends everything it started.
  */
 #include "../agent.h"
@@ -88,7 +88,7 @@ static int fail(chan_t *ch, const char *what, DWORD err, int status)
     return 1;
 }
 
-int stream_run(chan_t *ch, const char *test, const char *stream, char **cmd)
+int stream_run(chan_t *ch, const char *device, const char *test, const char *stream, char **cmd)
 {
     chan = ch;
     InitializeCriticalSection(&sending);
@@ -106,6 +106,7 @@ int stream_run(chan_t *ch, const char *test, const char *stream, char **cmd)
 
     const char *home = getenv("USERPROFILE");
     if (home) SetCurrentDirectoryA(home);
+    SetEnvironmentVariableA("LAB_DEVICE", device);
     SetEnvironmentVariableA("LAB_TEST_ID", test);
     SetEnvironmentVariableA("LAB_EXEC_ID", stream);
 

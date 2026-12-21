@@ -1,5 +1,5 @@
 /* Noise_NNpsk0_25519_ChaChaPoly_BLAKE2b: the encryption on every connection
- * to the lab server. See docs/server-design.md.
+ * to the lab server.
  *
  *   -> psk, e
  *   <- e, ee

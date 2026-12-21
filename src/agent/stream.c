@@ -13,7 +13,7 @@
  *                        2 DATA    stderr
  *                        3 STATUS  the exit status in decimal, last
  *
- * The command gets LAB_TEST_ID and LAB_EXEC_ID in its environment, starts in
+ * The command gets LAB_DEVICE, LAB_TEST_ID and LAB_EXEC_ID in its environment, starts in
  * the home directory, and is killed if the connection closes before it ends.
  * A command named "lab-agent" is this agent itself, wherever it is installed.
  */
@@ -104,5 +104,5 @@ int stream_main(int argc, char **argv)
         stream_end(&ch, 126);
         return 1;
     }
-    return stream_run(&ch, test, stream, cmd);
+    return stream_run(&ch, id, test, stream, cmd);
 }

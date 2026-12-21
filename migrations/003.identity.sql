@@ -1,7 +1,7 @@
 -- 003.identity.sql: who may connect to the lab server.
 --
 -- Every connection to the server starts with a Noise NNpsk0 handshake keyed by
--- the connecting identity's own secret (docs/server-design.md). The role says
+-- the connecting identity's own secret. The role says
 -- what the connection is once the handshake succeeds: a device's agent waiting
 -- for commands, or a commander giving them.
 --

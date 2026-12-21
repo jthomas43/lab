@@ -31,10 +31,11 @@ static void close_fd(int *fd)
     *fd = -1;
 }
 
-static void run_command(char **cmd, const char *test, const char *stream)
+static void run_command(char **cmd, const char *device, const char *test, const char *stream)
 {
     const char *home = getenv("HOME");
     if (home && chdir(home) != 0) fprintf(stderr, "lab-agent: cannot change to %s: %s\n", home, strerror(errno));
+    setenv("LAB_DEVICE", device, 1);
     setenv("LAB_TEST_ID", test, 1);
     setenv("LAB_EXEC_ID", stream, 1);
     signal(SIGPIPE, SIG_DFL);
@@ -51,7 +52,7 @@ static void run_command(char **cmd, const char *test, const char *stream)
     _exit(err == ENOENT ? 127 : 126);
 }
 
-int stream_run(chan_t *ch, const char *test, const char *stream, char **cmd)
+int stream_run(chan_t *ch, const char *device, const char *test, const char *stream, char **cmd)
 {
     int in[2], out[2], err[2];
     if (pipe2(in, O_CLOEXEC) || pipe2(out, O_CLOEXEC) || pipe2(err, O_CLOEXEC)) {
@@ -71,7 +72,7 @@ int stream_run(chan_t *ch, const char *test, const char *stream, char **cmd)
         dup2(out[1], 1);
         dup2(err[1], 2);
         close(ch->fd);
-        run_command(cmd, test, stream);
+        run_command(cmd, device, test, stream);
     }
     close(in[0]);
     close(out[1]);

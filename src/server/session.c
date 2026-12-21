@@ -1,7 +1,6 @@
 // what travels on a connection: the Noise handshake, then encrypted frames
 // whose plaintext is a stream of lines. a connection on the unix socket has
 // no handshake, and its frames are a length and the plaintext.
-// see docs/server-design.md
 //
 // every function that can close the connection returns ERR when it did, and
 // its callers stop touching the connection

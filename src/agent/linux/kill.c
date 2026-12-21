@@ -1,5 +1,7 @@
-/* lab-agent kill: stop every process that `lab-agent run` tagged with a test
- * (or with one exec of a test), wherever it has ended up in the process tree.
+/* Stop every process the agent started for a test, for one command of a
+ * test, or for this device at all, wherever it has ended up in the process
+ * tree. Every command is started with LAB_DEVICE, LAB_TEST_ID and LAB_EXEC_ID
+ * in its environment, which its children inherit even if they daemonise.
  */
 #include "../agent.h"
 
@@ -17,7 +19,7 @@
 
 /* True if every tag ("NAME=value") is an entry of the process's environment.
  * Processes we may not inspect (other users') and zombies do not match. */
-static int tagged(pid_t pid, char tags[][64], int ntags)
+static int tagged(pid_t pid, char tags[][96], int ntags)
 {
     char path[64];
     snprintf(path, sizeof path, "/proc/%ld/environ", (long)pid);
@@ -52,7 +54,7 @@ static int tagged(pid_t pid, char tags[][64], int ntags)
 }
 
 /* Send sig (0: just count) to every tagged process but ourselves. */
-static int signal_tagged(char tags[][64], int ntags, int sig)
+static int signal_tagged(char tags[][96], int ntags, int sig)
 {
     DIR *proc = opendir("/proc");
     if (!proc) return -1;
@@ -72,12 +74,15 @@ static int signal_tagged(char tags[][64], int ntags, int sig)
 
 int kill_main(int argc, char **argv)
 {
-    char tags[MAX_TAGS][64];
+    char tags[MAX_TAGS][96];
     int ntags = 0;
     long grace_ms = 2000;
 
     for (int i = 0; i < argc; i++) {
-        const char *var = !strcmp(argv[i], "--test") ? "LAB_TEST_ID" : !strcmp(argv[i], "--exec") ? "LAB_EXEC_ID" : NULL;
+        const char *var = !strcmp(argv[i], "--test") ? "LAB_TEST_ID"
+                        : !strcmp(argv[i], "--exec") ? "LAB_EXEC_ID"
+                        : !strcmp(argv[i], "--device") ? "LAB_DEVICE"
+                        : NULL;
         if (var && i + 1 < argc && ntags < MAX_TAGS) {
             if (snprintf(tags[ntags], sizeof tags[0], "%s=%s", var, argv[++i]) >= (int)sizeof tags[0]) {
                 fprintf(stderr, "lab-agent: kill: id too long\n");
@@ -92,7 +97,7 @@ int kill_main(int argc, char **argv)
         }
     }
     if (ntags == 0) {
-        fprintf(stderr, "usage: lab-agent kill (--test ID | --exec ID) [--grace MS]\n");
+        fprintf(stderr, "lab-agent: kill: bad arguments\n");
         return 2;
     }
 

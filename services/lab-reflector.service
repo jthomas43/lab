@@ -1,0 +1,23 @@
+# The commander's reflector. From the checkout:
+#
+#   sudo install bin/reflector /usr/local/bin/lab-reflector
+#   sudo cp services/lab-reflector.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now lab-reflector
+#
+# UDP ports 4701 and 4702 must be open in the firewall. Two ports here plus two on a second host (running
+# `lab-agent reflect`) give `lab net probe` the four samples hyperdht uses.
+
+[Unit]
+Description=Lab reflector (reports each sender's public UDP address)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/lab-reflector 4701 4702
+DynamicUser=yes
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

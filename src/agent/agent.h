@@ -5,15 +5,14 @@
 
 #include <stdarg.h>
 
-#define LAB_AGENT_VERSION "0.6"
+#define LAB_AGENT_VERSION "0.8"
 
 int agent_main(int argc, char **argv); /* any command, as from the command line */
 int connect_main(int argc, char **argv);
 int stream_main(int argc, char **argv);
 int probe_main(int argc, char **argv);
-int run_main(int argc, char **argv);
+/* Kill tagged processes: --test ID, --exec ID, --device ID, all given must match. */
 int kill_main(int argc, char **argv);
-int info_main(int argc, char **argv);
 
 /* Streams: see stream.c. */
 #define STREAM_DATA 0
@@ -35,7 +34,7 @@ void stream_end(chan_t *ch, int status);
 int stream_spawn(const chan_t *control, int argc, char **argv);
 /* Run cmd with its input and output on the stream, until it exits or the
  * connection closes. Returns the stream process's own exit status. */
-int stream_run(chan_t *ch, const char *test, const char *stream, char **cmd);
+int stream_run(chan_t *ch, const char *device, const char *test, const char *stream, char **cmd);
 
 /* Hex of "arg0 NUL arg1 NUL ... argN" -> NULL-terminated argv, or NULL if malformed. */
 char **decode_argv(const char *hex);

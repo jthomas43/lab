@@ -1,12 +1,13 @@
 /* lab-agent: the one binary installed on every lab device.
  *
  *   lab-agent connect  stay connected to the lab server and do what it says
- *   lab-agent stream   run one command for the server; started by connect
- *   lab-agent probe    report this device's public address and NAT behaviour
  *   lab-agent reflect  act as a reflector for other devices' probes
- *   lab-agent run      start a command tagged with the test it belongs to
- *   lab-agent kill     stop everything a test (or one command of it) started
- *   lab-agent info     describe this device
+ *   lab-agent probe    report this device's public address and NAT behaviour
+ *   lab-agent stream   run one command for the server; started by connect
+ *
+ * connect is what a device runs. probe is for the server: a command named
+ * lab-agent that arrives on a stream is this program, whatever is on the
+ * PATH. stream is the agent starting itself, and is not in the help.
  */
 #include "agent.h"
 #include "../net.h"
@@ -31,13 +32,6 @@ static int usage(FILE *out)
             "      ask reflectors how this device looks from outside; prints JSON\n"
             "  reflect PORT [PORT...]\n"
             "      serve as a reflector on these UDP ports\n"
-            "  run [--test ID] [--exec ID] [--device ID] (HEX | -- COMMAND [ARG...])\n"
-            "      run a command with LAB_TEST_ID, LAB_EXEC_ID and LAB_DEVICE set;\n"
-            "      HEX is the arguments joined by NUL bytes, in hex\n"
-            "  kill (--test ID | --exec ID) [--grace MS]\n"
-            "      stop every process started by `run` with these ids\n"
-            "  info\n"
-            "      describe this device (OS, architecture, CPUs, memory); prints JSON\n"
             "  version\n");
     return out == stdout ? 0 : 2;
 }
@@ -59,9 +53,6 @@ int agent_main(int argc, char **argv)
     if (!strcmp(cmd, "stream")) return stream_main(argc - 2, argv + 2);
     if (!strcmp(cmd, "probe")) return probe_main(argc - 2, argv + 2);
     if (!strcmp(cmd, "reflect")) return reflect_run("lab-agent reflect", argc - 2, argv + 2);
-    if (!strcmp(cmd, "run")) return run_main(argc - 2, argv + 2);
-    if (!strcmp(cmd, "kill")) return kill_main(argc - 2, argv + 2);
-    if (!strcmp(cmd, "info")) return info_main(argc - 2, argv + 2);
     if (!strcmp(cmd, "version")) {
         puts(LAB_AGENT_VERSION);
         return 0;

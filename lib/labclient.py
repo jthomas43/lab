@@ -447,6 +447,13 @@ class Test:
         if code is None:
             e.kill()
             return EXIT_TIMEOUT, e.output
+        if e.error:
+            # The stream closed with no status. If that is because a device or
+            # the server dropped out, the watcher is about to say so: its
+            # reason is the one worth reporting.
+            deadline = time.monotonic() + 1
+            while not self.lost and time.monotonic() < deadline:
+                time.sleep(0.02)
         self.check()
         if e.error:
             raise LabError(f"{device}: {e.error}")

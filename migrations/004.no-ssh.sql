@@ -1,6 +1,6 @@
 -- 004.no-ssh.sql: what only the ssh tunnels needed.
 --
--- Devices are reached through the lab server now (docs/server-design.md).
+-- Devices are reached through the lab server now.
 --
 --   * A lease is a connection to the server, held in its memory: a test holds
 --     its devices for as long as `lab test start` stays connected. The lease

@@ -1,6 +1,6 @@
 // lab-server: the one place device agents and commanders connect to. agents
 // over TCP, each with its device's key; commanders (`lab`, on this machine)
-// through a unix socket. see docs/server-design.md
+// through a unix socket.
 
 #include "all.h"
 #include <arpa/inet.h>

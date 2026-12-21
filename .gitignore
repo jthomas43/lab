@@ -12,3 +12,4 @@ build
 src/server/build
 __pycache__
 tags
+agents

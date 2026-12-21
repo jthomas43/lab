@@ -291,8 +291,21 @@ check "  and that agent's connection is closed" grep -q "e2e-a: closed: no answe
 kill -CONT $a_pid
 check "  and it reconnects, free" wait_for 15 free e2e-a
 
+# An agent that starts kills what an earlier one left behind for its device.
+env LAB_DEVICE=e2e-b sleep 601 &
+stale=$!
+env LAB_DEVICE=e2e-other sleep 602 &
+other=$!
+sleep 0.5   # until both have their environment
+start_agent e2e-b; b_pid=$agent_pid
+check "an agent that starts kills what was left running for its device" wait_for 5 sh -c "! kill -0 $stale 2>/dev/null"
+check "  and nothing of another device's" kill -0 $other
+kill $other $stale 2>/dev/null
+
 # The agent comes back by itself when the server does.
-py_bg 'with Test(["e2e-a"], "orphan") as t: t.run("e2e-a", "sleep 30")' "$tmp/orphan.err"
+py_bg 'with Test(["e2e-a"], "orphan") as t:
+    t.run("e2e-a", "setsid sleep 603 >/dev/null 2>&1 &")
+    t.run("e2e-a", "sleep 30")' "$tmp/orphan.err"
 orphan=$bg
 wait_for 5 held e2e-a; sleep 0.5
 kill $server_pid; wait $server_pid 2>/dev/null
@@ -302,6 +315,7 @@ check "  and says so" grep -q "lost the lab server" "$tmp/orphan.err"
 check "the server removes its socket when it stops" test ! -e "$LAB_SOCKET"
 check "the agent notices the server is gone" wait_for 5 grep -q "trying again in" "$tmp/e2e-a.log"
 check "  and kills the command it was running" wait_for 5 sh -c '! pgrep -f "^sleep 30$"'
+check "  and what the test had left in the background" wait_for 5 sh -c '! pgrep -f "^sleep 603$"'
 check "the server restarts" start_server
 check "  and closes the test the last one left running" test "$(last_test)" = aborted
 check "the agent reconnects" wait_for 15 connected e2e-a

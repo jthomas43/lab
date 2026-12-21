@@ -1,0 +1,25 @@
+# Keeps a device connected to the lab server from boot.
+#
+# On the device: put the key that `lab device add ID` printed in a file only the
+# user can read, edit the CHANGE-ME values, install this as
+# /etc/systemd/system/lab-agent.service, then
+# `sudo systemctl enable --now lab-agent`.
+#
+# The agent reconnects by itself; Restart is for the agent dying.
+
+[Unit]
+Description=Lab agent (connection to the lab server)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=CHANGE-ME
+ExecStart=/home/CHANGE-ME/.lab/lab-agent connect \
+    --id CHANGE-ME \
+    --server CHANGE-ME:8443 \
+    --key /home/CHANGE-ME/.lab/key
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

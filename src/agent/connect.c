@@ -2,9 +2,14 @@
  *
  * The agent connects out, so the device needs no listening port and can sit
  * behind any NAT. Every connection is encrypted and authenticated with the
- * device's own key (see ../noise.h and docs/server-design.md). When the
+ * device's own key (see ../noise.h). When the
  * connection fails for any reason the agent connects again, backing off
  * while the server is unreachable.
+ *
+ * A device that is not connected runs nothing for any test: when the
+ * connection is lost, and when the agent starts, it kills everything that was
+ * started here for this device. The server has given the test up by then, or
+ * will as soon as it notices.
  *
  * Once connected the agent says hello, then reads lines from the server:
  *
@@ -49,7 +54,7 @@ static void logmsg(const char *fmt, ...)
     va_end(ap);
 }
 
-/* Kill every process tagged with the test, as `lab-agent kill --test` does.
+/* Kill every process tagged with the test.
  * This waits out the grace period, a second or two with nothing else read. */
 static int sweep(chan_t *ch, const char *test)
 {
@@ -66,6 +71,17 @@ static int sweep(chan_t *ch, const char *test)
      * server is holding the device back until it hears. */
     snprintf(reply, sizeof reply, "swept %s\n", test);
     return chan_send(ch, reply, strlen(reply)) == CHAN_OK;
+}
+
+/* Kill everything started on this device for any test: every command is
+ * tagged with the device's id (LAB_DEVICE). Like a sweep, this can take a
+ * second or two. */
+static void kill_everything(void)
+{
+    char id[NOISE_ID_MAX + 1];
+    char *args[] = {"--device", id, NULL};
+    snprintf(id, sizeof id, "%s", agent_id);
+    if (kill_main(2, args) != 0) logmsg("could not clean up after losing the server");
 }
 
 /* Start the process that runs a command. If it cannot be started there is
@@ -200,6 +216,8 @@ int connect_main(int argc, char **argv)
     agent_server = server;
     agent_key_path = key_path;
 
+    kill_everything(); /* what an agent that died left behind */
+
     static chan_t ch;
     long long delay = 500; /* doubled before its first use */
     for (;;) {
@@ -208,6 +226,7 @@ int connect_main(int argc, char **argv)
             logmsg("connected to %s as %s", server, id);
             serve(&ch);
             chan_close(&ch);
+            kill_everything();
             connected_ms = net_now_ms() - started;
         }
         delay = backoff(delay, connected_ms);

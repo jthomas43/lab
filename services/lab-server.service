@@ -1,0 +1,29 @@
+# The lab server, from boot.
+#
+# It must run as the user who runs `lab`: the unix socket it makes is for its
+# owner only. From the checkout, as that user:
+#
+#   sed "s|LAB-USER|$USER|g; s|LAB-DIR|$PWD|g" services/lab-server.service \
+#       | sudo tee /etc/systemd/system/lab-server.service >/dev/null
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now lab-server
+#
+# TCP port 8443 must be open in the firewall: it is where agents connect.
+# Stopping the server ends every running test.
+
+[Unit]
+Description=Lab server (devices connect to it, lab runs tests through it)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=LAB-USER
+WorkingDirectory=LAB-DIR
+ExecStart=LAB-DIR/bin/lab-server --port 8443 --socket LAB-DIR/lab.sock --db LAB-DIR/lab.db
+Restart=always
+RestartSec=2
+# The database holds every device's key.
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

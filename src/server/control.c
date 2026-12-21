@@ -49,8 +49,7 @@
 // exec in any running test: the socket's permissions are the only gate.
 //
 // a test is the commander's connection, from `take` until it closes, and a
-// held device is its agent's connection on that test's list. see "Leases" in
-// docs/server-design.md
+// held device is its agent's connection on that test's list.
 
 #define _GNU_SOURCE
 #include "all.h"

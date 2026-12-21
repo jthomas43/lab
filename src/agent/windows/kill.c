@@ -1,5 +1,6 @@
-/* lab-agent kill: stop every process that `lab-agent run` tagged with a test
- * (or with one exec of a test), wherever it has ended up in the process tree.
+/* Stop every process the agent started for a test, for one command of a
+ * test, or for this device at all, wherever it has ended up in the process
+ * tree.
  *
  * As on Linux the tags are found in each process's environment. Windows has
  * no call for reading another process's environment, so it is read out of
@@ -32,7 +33,7 @@ static int read_at(HANDLE process, ULONG_PTR address, void *out, SIZE_T size)
 }
 
 /* True if every tag (L"NAME=value") is an entry of the process's environment. */
-static int tagged(HANDLE process, wchar_t tags[][64], int ntags)
+static int tagged(HANDLE process, wchar_t tags[][96], int ntags)
 {
     PROCESS_BASIC_INFORMATION basic;
     ULONG_PTR params, env;
@@ -62,7 +63,7 @@ static int tagged(HANDLE process, wchar_t tags[][64], int ntags)
 }
 
 /* Terminate every tagged process but ourselves; returns how many, or -1. */
-static int terminate_tagged(wchar_t tags[][64], int ntags)
+static int terminate_tagged(wchar_t tags[][96], int ntags)
 {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return -1;
@@ -83,17 +84,20 @@ static int terminate_tagged(wchar_t tags[][64], int ntags)
 
 int kill_main(int argc, char **argv)
 {
-    wchar_t tags[MAX_TAGS][64];
+    wchar_t tags[MAX_TAGS][96];
     int ntags = 0;
 
     for (int i = 0; i < argc; i++) {
-        const char *var = !strcmp(argv[i], "--test") ? "LAB_TEST_ID" : !strcmp(argv[i], "--exec") ? "LAB_EXEC_ID" : NULL;
+        const char *var = !strcmp(argv[i], "--test") ? "LAB_TEST_ID"
+                        : !strcmp(argv[i], "--exec") ? "LAB_EXEC_ID"
+                        : !strcmp(argv[i], "--device") ? "LAB_DEVICE"
+                        : NULL;
         if (var && i + 1 < argc && ntags < MAX_TAGS) {
-            if (strlen(var) + strlen(argv[i + 1]) + 2 > 64) {
+            if (strlen(var) + strlen(argv[i + 1]) + 2 > 96) {
                 fprintf(stderr, "lab-agent: kill: id too long\n");
                 return 2;
             }
-            swprintf(tags[ntags++], 64, L"%hs=%hs", var, argv[i + 1]);
+            swprintf(tags[ntags++], 96, L"%hs=%hs", var, argv[i + 1]);
             i++;
         } else if (!strcmp(argv[i], "--grace") && i + 1 < argc) {
             i++; /* accepted for compatibility: Windows has no polite signal to wait out */
@@ -103,7 +107,7 @@ int kill_main(int argc, char **argv)
         }
     }
     if (ntags == 0) {
-        fprintf(stderr, "usage: lab-agent kill (--test ID | --exec ID) [--grace MS]\n");
+        fprintf(stderr, "lab-agent: kill: bad arguments\n");
         return 2;
     }
 
