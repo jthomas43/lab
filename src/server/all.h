@@ -8,7 +8,13 @@
 #include <sys/epoll.h>
 #include <sys/socket.h>
 
-#define MAX_SOCKET 256
+// every connection there can be at once: agents, their streams, commanders
+#define MAX_SOCKET 1024
+// connections that have not shown a key yet: this many from one address, and
+// this many altogether, so that strangers cannot fill the table. one site's
+// agents share an address and may all reconnect at once
+#define MAX_UNKNOWN_PER_ADDR 16
+#define MAX_UNKNOWN (MAX_SOCKET / 4)
 
 #define OK 0
 #define ERR 1
@@ -38,6 +44,15 @@
 #define IDLE_TIMEOUT_MS 90000
 // an agent told to clean up after a test that does not say it has
 #define SWEEP_TIMEOUT_MS 10000
+// the agent protocols this server can use, oldest and newest: see
+// LAB_PROTOCOL in ../agent/agent.h. an agent outside the range stays
+// connected and listed, but no test can take it
+#define PROTOCOL_MIN 1
+#define PROTOCOL_MAX 1
+// how long a test may hold its devices unless its `take` says otherwise, and
+// the most it may ask for
+#define TEST_LIMIT_S 1800
+#define TEST_LIMIT_MAX_S (30 * 24 * 3600)
 // from `exec` until the agent has connected back for it
 #define STREAM_OPEN_TIMEOUT_MS 15000
 // a stream whose other end is gone, with output its peer has yet to read
@@ -100,6 +115,8 @@ struct connection_s {
 
     uint64_t accepted_ts;
 
+    unsigned listener : 1;
+
     // on the unix socket, or the listener for it: no handshake, and frames
     // are not encrypted
     unsigned local : 1;
@@ -113,6 +130,7 @@ struct connection_s {
     // one, and its other connections will be streams
     unsigned control : 1;
     char agent_version[WORD_SIZE];
+    int protocol; // what its hello said, or 1: agents older than the word spoke that
     char os[WORD_SIZE];
     char arch[WORD_SIZE];
 
@@ -128,6 +146,7 @@ struct connection_s {
     uint64_t test_id;
     connection_t *agents;
     unsigned ending : 1; // it said how the test went, and waits for the agents
+    uint32_t limit_s;    // the server ends it after this long. 0: never
 
     // a stream is one command on a device, and two connections: the one a
     // commander asked for it on with `exec`, and the one the agent opened
@@ -217,6 +236,7 @@ void session_resume(connection_t *c);
 // control.c: what the lines mean
 int control_line(connection_t *c, char *line);
 void control_timeout(connection_t *c);
+void control_limit(connection_t *c);
 void control_closed(connection_t *c);
 
 // db.c

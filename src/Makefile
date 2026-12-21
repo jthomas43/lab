@@ -60,7 +60,12 @@ server:
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -o $@ test/noise_test.c noise.c monocypher/monocypher.c
 
-test: all ../build/noise_test
+# An agent from the future, for testing what the server makes of one.
+../build/lab-agent-next: $(AGENT_DEPS)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(LDFLAGS) -DLAB_PROTOCOL=99 -o $@ $(AGENT_SRC)
+
+test: all ../build/noise_test ../build/lab-agent-next
 	$(MAKE) -C server debug
 	../build/noise_test
 	test/e2e.sh

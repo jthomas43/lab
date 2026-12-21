@@ -13,3 +13,5 @@ src/server/build
 __pycache__
 tags
 agents
+src/server/fuzz/corpus
+crash-*

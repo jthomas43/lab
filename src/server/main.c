@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -110,6 +111,20 @@ int main(int argc, char **argv) {
 
     // logs go to a file or the journal, and should not sit in a buffer
     setvbuf(stdout, NULL, _IOLBF, 0);
+
+    // a file descriptor for every connection, and some for the listeners,
+    // the database and epoll. the usual soft limit is 1024
+    struct rlimit files;
+    rlim_t need = MAX_SOCKET + 64;
+
+    if (getrlimit(RLIMIT_NOFILE, &files) == 0 && files.rlim_cur < need) {
+        files.rlim_cur = files.rlim_max < need ? files.rlim_max : need;
+
+        if (setrlimit(RLIMIT_NOFILE, &files) != 0 || files.rlim_cur < need) {
+            fprintf(stderr, "lab-server: only %llu file descriptors allowed, %llu wanted: raise `ulimit -n`\n",
+                    (unsigned long long)files.rlim_cur, (unsigned long long)need);
+        }
+    }
 
     if (server_init(&server) != OK) {
         return 1;

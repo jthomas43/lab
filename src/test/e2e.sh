@@ -106,6 +106,22 @@ table() { "$lab" devices | grep "^e2e-a .*linux/$(uname -m) .*online .*$("$agent
 check "a device with no agent is listed as offline" no_agent
 check "the table shows the agent's OS, state and version" table
 
+# An agent whose protocol this server does not speak.
+"$lab" device add e2e-next --kind other >"$tmp/e2e-next.key" 2>/dev/null
+"$root/build/lab-agent-next" connect --id e2e-next --server "127.0.0.1:$port" --key "$tmp/e2e-next.key" 2>>"$tmp/e2e-next.log" &
+next_pid=$!; pids="$pids $next_pid"
+too_new() { device e2e-next 'd["online"] and d["agent"]["usable"] == "new"'; }
+check "an agent with a protocol the server does not speak is listed as unusable" wait_for 5 too_new
+check "  and the table says so" sh -c "'$lab' devices | grep -q '^e2e-next .*unusable: agent too new'"
+check "  and the agent is told why" grep -q "speaks protocol 99 and the server 1 to 1: upgrade the server" "$tmp/e2e-next.log"
+not_taken() {
+    ! PYTHONPATH=$root/lib python3 -c 'from labclient import Test; Test(["e2e-next"])' 2>"$tmp/next.err" &&
+        grep -q "too new for this lab server" "$tmp/next.err"
+}
+check "  and no test can take it" not_taken
+check "  and the others are unaffected" device e2e-a 'd["agent"]["usable"] == "ok"'
+kill $next_pid; wait $next_pid 2>/dev/null
+
 # Who may connect.
 "$lab" device rm e2e-rm >/dev/null 2>&1
 start_agent e2e-a "$tmp/e2e-b.key"; kill_later=$agent_pid   # e2e-a.log gets the refusal
@@ -116,6 +132,25 @@ check "a device's old key is refused after a rekey" wait_for 5 grep -q "wrong ke
 check "a removed device's key is refused" wait_for 5 grep -q "wrong key" "$tmp/e2e-rm.log"
 check "  and the agent that holds the right key is still connected" connected e2e-a
 kill $kill_later; wait $kill_later 2>/dev/null
+
+# Strangers cannot fill the server's table: only so many connections from one
+# address may be waiting to show a key.
+crowd() { python3 -c "
+import select, socket, sys, time
+socks = [socket.create_connection(('127.0.0.1', $port)) for _ in range(24)]
+time.sleep(1)   # not long: the ones let in are closed too, after 10s without a handshake
+closed = 0
+for s in select.select(socks, [], [], 0)[0]:
+    try:
+        closed += s.recv(1) == b''
+    except ConnectionError:
+        closed += 1
+sys.exit(0 if closed == 8 else 1)"; }
+check "connections past 16 from one address that show no key are refused" crowd
+check "  and the agents already connected are untouched" connected e2e-a
+start_agent e2e-off "$tmp/e2e-a.key"; crowd_pid=$agent_pid   # a wrong key, but a handshake the server answers
+check "  and when they have gone a new connection is let in" wait_for 5 grep -q "wrong key" "$tmp/e2e-off.log"
+kill $crowd_pid; wait $crowd_pid 2>/dev/null
 
 # Things that are not the protocol at all.
 junk() { python3 -c "
@@ -269,6 +304,43 @@ py 'with Test(["e2e-a"]) as t:
     time.sleep(0.5); e.kill()
     assert e.returncode == 255 and e.error == "killed"'
 check "killing a command stops it on the device" wait_for 5 sh -c '! pgrep -f "^sleep 78$"'
+
+# A test ended from outside.
+py_bg 'with Test(["e2e-a"], "stuck") as t: t.run("e2e-a", "sleep 79")' "$tmp/stuck.err"
+stuck=$bg
+wait_for 5 held e2e-a; sleep 0.5
+stuck_id=$(sql "SELECT max(id) FROM test")
+check "lab test end ends a running test" "$lab" test end "$stuck_id"
+check "  and its device is free when that returns" free e2e-a
+wait $stuck; stuck_status=$?
+check "  and its program fails" test $stuck_status != 0
+check "  and is told why" grep -q "ended by .lab test end" "$tmp/stuck.err"
+check "  and it is recorded as aborted" test "$(last_test)" = aborted
+check "  and its command was killed" wait_for 5 sh -c '! pgrep -f "^sleep 79$"'
+not_running() { ! "$lab" test end "$stuck_id" 2>"$tmp/end.err" && grep -q "is not running" "$tmp/end.err"; }
+check "ending a test that is not running is refused" not_running
+py_bg 'Test(["e2e-a"], "frozen").run("e2e-a", "sleep 77")' /dev/null; frozen=$bg
+wait_for 5 held e2e-a; sleep 0.5
+kill -STOP $frozen
+end_frozen() { "$lab" test end "$(sql "SELECT max(id) FROM test")" && free e2e-a; }
+check "a test whose program has frozen can be ended too" end_frozen
+check "  and its command was killed" wait_for 5 sh -c '! pgrep -f "^sleep 77$"'
+kill -KILL $frozen; wait $frozen 2>/dev/null
+
+# A test may only hold its devices for so long.
+py_bg 'with Test(["e2e-a"], "long", limit=2) as t: t.run("e2e-a", "sleep 76")' "$tmp/limit.err"
+wait $bg; limit_status=$?
+check "a test that runs past its limit is ended" test $limit_status != 0
+check "  and is told why" grep -q "ran past its time limit of 2s" "$tmp/limit.err"
+check "  and it is recorded as aborted" test "$(last_test)" = aborted
+check "  and its device is free" wait_for 5 free e2e-a
+check "  and its command was killed" wait_for 5 sh -c '! pgrep -f "^sleep 76$"'
+within() { LAB_TEST_LIMIT=$1 py 'with Test(["e2e-a"], "short", limit=1) as t: t.run("e2e-a", "sleep 2")'; }
+check "LAB_TEST_LIMIT overrides the program's limit" within 60
+check "  and 0 means no limit" within 0
+check "a test that ends in time is left alone" test "$(last_test)" = done
+bad_limit() { ask "take e2e tester limit=x e2e-a" | grep -q "^err bad limit"; }
+check "a limit that is not a number is refused" bad_limit
 
 # A device drops out in the middle of a test.
 py_bg 'with Test(["e2e-a", "e2e-b"], "losing") as t: t.run("e2e-a", "sleep 30")' "$tmp/lost.err"

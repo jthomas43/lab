@@ -24,7 +24,7 @@ def run():
     args = parser.parse_args()
     if args.sender == args.receiver:
         raise labtest.TestError("sender and receiver must be different devices")
-    test_dir = labtest.start("iperf", [args.sender, args.receiver])
+    test_dir = labtest.start("iperf", [args.sender, args.receiver], expect=args.time)
 
     address, kind, seen = labtest.reach(args.sender, args.receiver)
     tools = {}

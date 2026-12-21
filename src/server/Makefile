@@ -65,7 +65,23 @@ test: $(TEST_BIN)
 	done; \
 	exit $$failed
 
+# fuzz what a stranger can send: see fuzz/handshake.c. needs clang. runs for
+# FUZZ_SECONDS, keeps what it learns in fuzz/corpus, and leaves any input that
+# broke something in a crash-* file here
+FUZZ_SECONDS ?= 60
+FUZZ_SRC := $(filter-out connection.c server.c,$(LIB_SRC))
+
+build/fuzz-handshake: fuzz/handshake.c $(LIB_SRC) $(HEADERS)
+	@mkdir -p $(@D)
+	clang -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined \
+		$(SQLITE_INC) $(FUZZ_SRC) $< -lsqlite3 -o $@
+
+fuzz: build/fuzz-handshake
+	@mkdir -p fuzz/corpus
+	@python3 fuzz/seeds.py fuzz/corpus
+	./build/fuzz-handshake -max_len=200 -max_total_time=$(FUZZ_SECONDS) fuzz/corpus
+
 clean:
 	rm -rf build ../../bin/lab-server
 
-.PHONY: main debug test clean
+.PHONY: main debug test fuzz clean

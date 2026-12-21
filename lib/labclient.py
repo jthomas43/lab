@@ -18,6 +18,8 @@ Environment:
   LAB_DB          path to the SQLite database (default: lab.db next to bin/)
   LAB_RESULTS_DIR where test directories are created (default: results/ next to bin/)
   LAB_HOLDER      name recorded as the holder of a test (default: $USER)
+  LAB_TEST_LIMIT  seconds a test may run before the server ends it; 0 for no
+                  limit (default: what the test program asks for, or 30 minutes)
 
 Standard library only.
 """
@@ -177,9 +179,9 @@ def agents():
     found = {}
     for line in reply:
         words = line.split()
-        if len(words) != 8 or words[0] != "device":
+        if len(words) != 9 or words[0] != "device":
             raise LabError(f"lab server: unexpected reply: {line!r}")
-        _, device_id, address, seconds, version, system, arch, test = words
+        _, device_id, address, seconds, version, system, arch, test, usable = words
         found[device_id] = {
             "address": address,
             "connected_s": int(seconds),
@@ -187,6 +189,8 @@ def agents():
             "os": None if system == "-" else system,
             "arch": None if arch == "-" else arch,
             "test_id": None if test == "-" else int(test),
+            # "ok", or "old" or "new": the agent speaks a protocol the server does not
+            "usable": usable,
         }
     return found
 
@@ -322,10 +326,29 @@ class Exec:
     terminate = kill
 
 
+# An agent the server cannot use, by which of the two is behind.
+INCOMPATIBLE = {
+    "old": "{}: its agent is too old for this lab server: upgrade the agent",
+    "new": "{}: its agent is too new for this lab server: upgrade the server",
+}
+
+LIMIT_MAX = 30 * 24 * 3600  # as the server's TEST_LIMIT_MAX_S
+
+
+def _duration(seconds):
+    for size, unit in ((3600, "h"), (60, "m")):
+        if seconds >= size and seconds % size == 0:
+            return f"{seconds // size}{unit}"
+    return f"{seconds}s"
+
+
 class Test:
     """A running test: the devices it holds, for as long as its connection lasts."""
 
-    def __init__(self, devices, test_type="adhoc", holder=None, wait=TAKE_WAIT):
+    def __init__(self, devices, test_type="adhoc", holder=None, wait=TAKE_WAIT, limit=None):
+        """limit: seconds the test may hold its devices before the server
+        ends it, 0 for no limit, None for the server's default (30 minutes).
+        $LAB_TEST_LIMIT, set by whoever runs the program, comes first."""
         self.devices = sorted(set(devices))
         self.type = test_type
         self.holder = holder or os.environ.get("LAB_HOLDER") or os.environ.get("USER") or "unknown"
@@ -335,7 +358,14 @@ class Test:
         if not self.devices:
             raise LabError("a test needs at least one device", 2)
 
+        if os.environ.get("LAB_TEST_LIMIT"):
+            limit = os.environ["LAB_TEST_LIMIT"]
+        if limit is not None and not (str(limit).isdigit() and int(limit) <= LIMIT_MAX):
+            raise LabError(f"bad test limit: {limit!r} (seconds, at most {LIMIT_MAX}, or 0 for none)", 2)
+        self.limit = None if limit is None else int(limit)
+
         self.lost = []
+        self.stopped = None  # why, if the server ended the test: `lab test end`, or its limit
         self._execs = set()
         self._lock = threading.Lock()
         self._ended = threading.Event()
@@ -365,11 +395,14 @@ class Test:
     def _take(self, wait):
         deadline = time.monotonic() + wait
         while True:
-            reply, result = self._conn.request(" ".join(["take", self.type, self.holder] + self.devices))
+            limit = [] if self.limit is None else [f"limit={self.limit}"]
+            reply, result = self._conn.request(" ".join(["take", self.type, self.holder] + limit + self.devices))
             if result == "ok":
                 return int(reply[0].split()[1])
             if result == "offline":
                 raise LabError(f"offline: {', '.join(line.split()[1] for line in reply)}")
+            if result == "incompatible":
+                raise LabError("; ".join(INCOMPATIBLE[line.split()[2]].format(line.split()[1]) for line in reply))
             if result != "busy":
                 raise LabError(f"lab server: {result}")
             busy = [line.split() for line in reply]
@@ -397,23 +430,36 @@ class Test:
             if line == "ok":
                 self._ended.set()
                 return
-            if line is not None and not line.startswith("lost "):
+            if line is not None and line.split()[:1] == ["stopped"]:
+                words = line.split()
+                if words[1:2] == ["limit"]:
+                    self.stopped = (
+                        f"it ran past its time limit of {_duration(int(words[2]))}"
+                        " (set LAB_TEST_LIMIT to a number of seconds, or 0 for none)"
+                    )
+                else:
+                    self.stopped = "ended by `lab test end`"
+            elif line is not None and not line.startswith("lost "):
                 continue
             if self._closed:
                 self._ended.set()
                 return
-            self.lost.append(line[5:] if line else "the lab server")
+            if not self.stopped:
+                self.lost.append(line[5:] if line else "the lab server")
             # Nothing the test is waiting for can be trusted to finish now.
             with self._lock:
                 running = list(self._execs)
             for e in running:
                 e.kill()
-            if line is None:
+            if line is None or self.stopped:
                 self._ended.set()
                 return
 
     def check(self):
-        """Raise if the test cannot go on: a device, or the server, has dropped out."""
+        """Raise if the test cannot go on: it was ended from outside, or a
+        device or the server has dropped out."""
+        if self.stopped:
+            raise LabError(f"test {self.id}: {self.stopped}")
         if self.lost:
             raise LabError(f"test {self.id}: lost {', '.join(self.lost)}")
 
@@ -452,7 +498,7 @@ class Test:
             # the server dropped out, the watcher is about to say so: its
             # reason is the one worth reporting.
             deadline = time.monotonic() + 1
-            while not self.lost and time.monotonic() < deadline:
+            while not (self.lost or self.stopped) and time.monotonic() < deadline:
                 time.sleep(0.02)
         self.check()
         if e.error:
@@ -510,7 +556,7 @@ class Test:
 
     def __exit__(self, kind, value, traceback):
         if kind is None:
-            self.end("failed" if self.lost else "done")
+            self.end("failed" if self.lost or self.stopped else "done")
         else:
             self.end("aborted" if issubclass(kind, KeyboardInterrupt) else "failed")
         return False

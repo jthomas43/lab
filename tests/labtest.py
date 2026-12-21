@@ -77,12 +77,19 @@ def main(run):
     sys.exit(code)
 
 
-def start(test_type, devices):
-    """Take the devices and begin the test. Returns the test's directory."""
+def start(test_type, devices, expect=None):
+    """Take the devices and begin the test. Returns the test's directory.
+
+    The server ends a test that holds its devices for more than 30 minutes.
+    A test that knows it will measure for `expect` seconds says so here, and
+    gets that long and ten minutes for everything around it, if that is more.
+    Whoever runs the program can set any limit with $LAB_TEST_LIMIT.
+    """
     global _test
     if _test:
         raise TestError("this program has already started its test")
-    _test = labclient.Test(devices, test_type)
+    limit = expect + 600 if expect is not None and expect + 600 > 1800 else None
+    _test = labclient.Test(devices, test_type, limit=limit)
     return _test.dir
 
 

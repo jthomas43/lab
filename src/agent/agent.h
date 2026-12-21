@@ -5,7 +5,17 @@
 
 #include <stdarg.h>
 
-#define LAB_AGENT_VERSION "0.8"
+#define LAB_AGENT_VERSION "0.9"
+
+/* The protocol this agent speaks with the server, said in its hello. It goes
+ * up only when a change would break an agent or a server that does not have
+ * it: a new line the other side must understand, a changed frame. What the
+ * other side can ignore (a new word in hello, a line an old agent logs and
+ * skips) does not count. hello, ping and pong never change, so that a server
+ * can always see an agent it cannot use, and say so. */
+#ifndef LAB_PROTOCOL
+#define LAB_PROTOCOL 1
+#endif
 
 int agent_main(int argc, char **argv); /* any command, as from the command line */
 int connect_main(int argc, char **argv);

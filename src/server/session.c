@@ -449,6 +449,13 @@ static void frame_handler(event_t *rev) {
     connection_t *c = rev->connection;
 
     if (rev->timed_out) {
+        // on a test the read event's timer is the test's time limit
+        if (c->ctype == CTYPE_COMMANDER) {
+            rev->timed_out = 0;
+            control_limit(c);
+            return;
+        }
+
         session_close(c, c->control ? "timed out: no ping" : "timed out: it never said what it is for");
         return;
     }

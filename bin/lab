@@ -19,6 +19,8 @@ Environment:
   LAB_RESULTS_DIR where test directories are created (default: results/ next to bin/)
   LAB_TEST_ID     a running test to act inside; set by labclient for the commands a test runs
   LAB_HOLDER      name recorded as the holder of a test (default: $USER)
+  LAB_TEST_LIMIT  seconds a test may run before the server ends it; 0 for no
+                  limit (default: 30 minutes, or what the test program asks for)
   LAB_REFLECTORS  reflectors for `lab network probe`, as IP:PORT separated by commas
 
 Exit codes: 0 ok, 1 error, 2 usage, 3 devices already in use.
@@ -197,6 +199,8 @@ def cmd_devices(args):
         agent, test = d["agent"], d["test"]
         if agent:
             state = f"online ({fmt_duration(agent['connected_s'] * 1000)})"
+            if agent["usable"] != "ok":
+                state = f"unusable: agent too {agent['usable']}"
         elif d["last_seen_at"]:
             state = f"offline ({fmt_duration(now - d['last_seen_at'])} ago)"
         else:
@@ -325,6 +329,28 @@ def cmd_device_rm(args):
     print(f"removed {args.device}")
     if agent:
         warn(f"{args.device}'s agent is still connected: stop it on the device")
+    return 0
+
+
+def cmd_test_end(args):
+    server = labclient.Connection()
+    try:
+        _, result = server.request(f"stop {args.id}")
+    finally:
+        server.close()
+    if result == "no such test":
+        raise LabError(f"test {args.id} is not running")
+    if result == "already ending":
+        warn(f"test {args.id} is already ending")
+    elif result != "ok":
+        raise LabError(f"lab server: {result}")
+    # Back when the devices are: they are killing what the test started.
+    deadline = time.monotonic() + 20
+    while any(a["test_id"] == args.id for a in labclient.agents().values()):
+        if time.monotonic() > deadline:
+            raise LabError(f"test {args.id} was ended, but its devices are still cleaning up")
+        time.sleep(0.2)
+    print(f"ended test {args.id}")
     return 0
 
 
@@ -507,7 +533,9 @@ def cmd_exec(args):
             test.status = "aborted"
             return labclient.EXIT_TIMEOUT
         if command.error:
-            warn(f"{args.device}: {command.error}")
+            # Why the command was cut off, if the test itself was ended.
+            why = getattr(test, "stopped", None) or (f"lost {', '.join(test.lost)}" if test.lost else command.error)
+            warn(f"{args.device}: {why}")
         if code != 0:
             test.status = "failed"
     return code
@@ -831,7 +859,7 @@ def build_parser():
 
     device_list_args(sub.add_parser("devices", help="shortcut for `lab device list`"))
 
-    p = sub.add_parser("test", help="list tests")
+    p = sub.add_parser("test", help="list tests, end one")
     tsub = p.add_subparsers(dest="test_command", metavar="<subcommand>", required=True)
 
     t = tsub.add_parser("list", help="show recent tests, newest first")
@@ -839,6 +867,15 @@ def build_parser():
     t.add_argument("--limit", type=int, default=20, metavar="N", help="how many to show (default: 20)")
     t.add_argument("--json", action="store_true", help="machine-readable output")
     t.set_defaults(func=cmd_test_list)
+    t = tsub.add_parser(
+        "end",
+        help="end a running test from outside",
+        description="End a test whose program is stuck or gone astray. Its devices kill what it "
+        "started and become free, its program is told and fails, and the test is recorded as "
+        "aborted. Returns once the devices are free.",
+    )
+    t.add_argument("id", metavar="ID", type=int)
+    t.set_defaults(func=cmd_test_end)
 
     p = sub.add_parser(
         "exec",

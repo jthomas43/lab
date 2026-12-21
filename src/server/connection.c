@@ -33,6 +33,41 @@ static int add_connection(connection_t *c) {
     return OK;
 }
 
+// whether a connection just accepted over TCP may stay. until its handshake
+// is done it is nobody's, and costs whoever opened it nothing
+static int admit(server_t *server, const struct sockaddr_storage *addr) {
+    static uint64_t said_ts;
+    const struct sockaddr_in *from = (const struct sockaddr_in *)addr;
+    int unknown = 0;
+    int same = 0;
+
+    for (int i = 0; i < MAX_SOCKET; i++) {
+        connection_t *c = &server->connection[i];
+
+        if (c->fd == -1 || c->listener || c->local || c->ctype != CTYPE_NONE) {
+            continue;
+        }
+
+        unknown++;
+        same += ((struct sockaddr_in *)&c->addr)->sin_addr.s_addr == from->sin_addr.s_addr;
+    }
+
+    if (same < MAX_UNKNOWN_PER_ADDR && unknown < MAX_UNKNOWN) {
+        return 1;
+    }
+
+    // someone may be doing this a thousand times a second
+    if (now_ts - said_ts >= 1000) {
+        char text[INET_ADDRSTRLEN] = "?";
+
+        inet_ntop(AF_INET, &from->sin_addr, text, sizeof(text));
+        printf("%s: refused: %d connections without a key from it, %d in all\n", text, same, unknown);
+        said_ts = now_ts;
+    }
+
+    return 0;
+}
+
 static void accept_handler(event_t *rev) {
     connection_t *ls = rev->connection;
 
@@ -52,6 +87,11 @@ static void accept_handler(event_t *rev) {
             }
             rev->ready = 0;
             return;
+        }
+
+        if (!ls->local && !admit(ls->server, &addr)) {
+            close(fd);
+            continue;
         }
 
         connection_t *c = get_connection(ls->server, fd);
@@ -140,6 +180,7 @@ connection_t *connection_listen(server_t *server, sockaddr_t *addr, socklen_t ad
     }
 
     c->local = addr->sa_family == AF_UNIX;
+    c->listener = 1;
     c->read->handler = accept_handler;
 
     // read only, the listener never writes

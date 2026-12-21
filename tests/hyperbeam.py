@@ -204,7 +204,7 @@ def run():
     args = parser.parse_args()
     if args.sender == args.receiver:
         raise labtest.TestError("sender and receiver must be different devices")
-    test_dir = labtest.start("hyperbeam", [args.sender, args.receiver])
+    test_dir = labtest.start("hyperbeam", [args.sender, args.receiver], expect=args.timeout)
     size = parse_size(args.size)
     directory = os.path.abspath(args.hyperbeam)
     pair = (args.sender, args.receiver)

@@ -38,6 +38,7 @@ for reflectors that are used to determine NAT type.
 Every device has an id and its own secret key. On the commander:
 
 ```
+bin/lab network add NETWORK --kind KIND     # once per network: the uplink its devices share
 (umask 077; bin/lab device add ID --kind KIND --network NETWORK > ID.key)
 ```
 

@@ -1,6 +1,6 @@
 // the lines of the control protocol. one or more words, then a newline
 //
-//   agent -> server      hello [version=V] [os=OS] [arch=ARCH]
+//   agent -> server      hello [version=V] [protocol=N] [os=OS] [arch=ARCH]
 //                        ping
 //                        swept TEST
 //   server -> agent      pong
@@ -8,13 +8,19 @@
 //                        open STREAM TEST HEX   run a command, see "streams" below
 //
 //   commander -> server  devices
-//   server -> commander  device ID ADDRESS SECONDS VERSION OS ARCH TEST   (one per connected agent)
+//   server -> commander  device ID ADDRESS SECONDS VERSION OS ARCH TEST USABLE   (one per connected agent)
+//                                        USABLE is "ok", or "old" or "new": the agent
+//                                        speaks a protocol this server does not
 //                        ok
 //
-//   commander -> server  take TYPE HOLDER DEVICE...
+//   commander -> server  take TYPE HOLDER [limit=SECONDS] DEVICE...
+//                                        the server ends the test after SECONDS
+//                                        (default 1800). limit=0: never
 //   server -> commander  taken TEST
 //                  or    offline DEVICE          (one per device with no agent)
 //                        err offline
+//                  or    incompatible DEVICE old|new   (one per agent this server cannot use)
+//                        err incompatible
 //                  or    busy device|network ID TEST held|ending   (one per thing another test has)
 //                        err busy        "ending" is a device cleaning up, free in a moment
 //
@@ -22,6 +28,13 @@
 //   server -> commander  ok              once every device has cleaned up
 //
 //   server -> commander  lost DEVICE     at any time during a test
+//
+//   commander -> server  stop TEST       end another connection's test
+//   server -> commander  ok
+//   server -> the test   stopped         then the server closes its connection
+//
+//   server -> commander  stopped limit SECONDS   the test ran past its limit,
+//                                        then the server closes its connection
 //
 // a request the server cannot serve is answered with "err REASON". TEST is
 // "-" where there is none.
@@ -111,6 +124,11 @@ static void release_networks(connection_t *t) {
             t->server->network[i].owner = NULL;
         }
     }
+}
+
+// whether this server can use an agent: "ok", or how its protocol is wrong
+static const char *usable(const connection_t *a) {
+    return a->protocol < PROTOCOL_MIN ? "old" : a->protocol > PROTOCOL_MAX ? "new" : "ok";
 }
 
 static void agent_unlink(connection_t *a) {
@@ -281,14 +299,29 @@ static int commander_take(connection_t *c, char *args) {
     char *holder = strtok(NULL, " ");
 
     if (!is_name(type) || !is_name(holder)) {
-        return session_printf(c, "err usage: take TYPE HOLDER DEVICE...\n");
+        return session_printf(c, "err usage: take TYPE HOLDER [limit=SECONDS] DEVICE...\n");
     }
 
     connection_t *agents[MAX_TAKE];
     int nagents = 0;
     int noffline = 0;
+    int nincompatible = 0;
+    unsigned long limit_s = TEST_LIMIT_S;
 
     for (char *word = strtok(NULL, " "); word; word = strtok(NULL, " ")) {
+        // not a device: '=' is in no name
+        if (strncmp(word, "limit=", 6) == 0) {
+            char *end;
+
+            limit_s = strtoul(word + 6, &end, 10);
+
+            if (word[6] == '\0' || *end != '\0' || limit_s > TEST_LIMIT_MAX_S) {
+                return session_printf(c, "err bad limit: seconds, at most %d, or 0 for none\n", TEST_LIMIT_MAX_S);
+            }
+
+            continue;
+        }
+
         if (!is_name(word)) {
             return session_printf(c, "err bad device id\n");
         }
@@ -300,6 +333,16 @@ static int commander_take(connection_t *c, char *args) {
             noffline++;
 
             if (session_printf(c, "offline %s\n", word) != OK) {
+                return ERR;
+            }
+
+            continue;
+        }
+
+        if (usable(a)[0] != 'o') {
+            nincompatible++;
+
+            if (session_printf(c, "incompatible %s %s\n", word, usable(a)) != OK) {
                 return ERR;
             }
 
@@ -323,6 +366,10 @@ static int commander_take(connection_t *c, char *args) {
 
     if (noffline) {
         return session_printf(c, "err offline\n");
+    }
+
+    if (nincompatible) {
+        return session_printf(c, "err incompatible\n");
     }
 
     if (nagents == 0) {
@@ -406,8 +453,14 @@ static int commander_take(connection_t *c, char *args) {
         }
     }
 
-    printf("test %llu: %s by %s, devices: %d, networks: %d\n", (unsigned long long)c->test_id, type, holder,
-           nagents, nnetworks);
+    c->limit_s = (uint32_t)limit_s;
+
+    if (c->limit_s) {
+        timer_start(c->read, c->limit_s * 1000);
+    }
+
+    printf("test %llu: %s by %s, devices: %d, networks: %d, limit: %us\n", (unsigned long long)c->test_id, type,
+           holder, nagents, nnetworks, c->limit_s);
 
     return session_printf(c, "taken %llu\n", (unsigned long long)c->test_id);
 }
@@ -423,6 +476,7 @@ static int commander_end(connection_t *c, char *status) {
 
     db_test_end(c->server, c->test_id, status);
     c->ending = 1;
+    timer_stop(c->read); // its time limit
 
     close_streams(c->server, c->test_id, NULL, "the test ended");
 
@@ -468,11 +522,14 @@ static int agent_hello(connection_t *c, char *args) {
     strcpy(c->agent_version, "-");
     strcpy(c->os, "-");
     strcpy(c->arch, "-");
+    c->protocol = 1;
 
     // words it does not know are for a newer server
     for (char *word = strtok(args, " "); word; word = strtok(NULL, " ")) {
         if (strncmp(word, "version=", 8) == 0) {
             set_word(c->agent_version, word + 8);
+        } else if (strncmp(word, "protocol=", 9) == 0) {
+            c->protocol = atoi(word + 9);
         } else if (strncmp(word, "os=", 3) == 0) {
             set_word(c->os, word + 3);
         } else if (strncmp(word, "arch=", 5) == 0) {
@@ -483,7 +540,18 @@ static int agent_hello(connection_t *c, char *args) {
     c->control = 1;
     timer_start(c->read, IDLE_TIMEOUT_MS);
 
-    printf("%s %s: agent %s on %s/%s\n", connection_addr(c), c->id, c->agent_version, c->os, c->arch);
+    printf("%s %s: agent %s on %s/%s, protocol %d\n", connection_addr(c), c->id, c->agent_version, c->os, c->arch,
+           c->protocol);
+
+    // it stays connected, so that `lab devices` can show what is wrong with
+    // it, and is told, for its own log. no test can take it
+    if (usable(c)[0] != 'o') {
+        printf("%s %s: unusable: its protocol is too %s for this server (%d to %d)\n", connection_addr(c), c->id,
+               usable(c), PROTOCOL_MIN, PROTOCOL_MAX);
+
+        return session_printf(c, "err this agent speaks protocol %d and the server %d to %d: upgrade the %s\n",
+                              c->protocol, PROTOCOL_MIN, PROTOCOL_MAX, usable(c)[0] == 'n' ? "server" : "agent");
+    }
 
     return OK;
 }
@@ -545,13 +613,68 @@ static int commander_devices(connection_t *c) {
 
         uint64_t seconds = (now_ts - a->accepted_ts) / 1000;
 
-        if (session_printf(c, "device %s %s %llu %s %s %s %s\n", a->id, connection_addr(a),
-                           (unsigned long long)seconds, a->agent_version, a->os, a->arch, test) != OK) {
+        if (session_printf(c, "device %s %s %llu %s %s %s %s %s\n", a->id, connection_addr(a),
+                           (unsigned long long)seconds, a->agent_version, a->os, a->arch, test, usable(a)) != OK) {
             return ERR;
         }
     }
 
     return session_printf(c, "ok\n");
+}
+
+// a test has held its devices for as long as it may. ended like one stopped
+// from outside: the program is told, the connection closes, and
+// control_closed does the rest
+void control_limit(connection_t *c) {
+    if (c->test_id == 0 || c->ending) {
+        return;
+    }
+
+    printf("test %llu: ended, past its limit of %us\n", (unsigned long long)c->test_id, c->limit_s);
+
+    if (session_printf(c, "stopped limit %u\n", c->limit_s) == OK) {
+        session_finish(c);
+    }
+}
+
+// end a test from outside, for one whose program is stuck. the test is its
+// commander's connection: closing that is what ends it, and control_closed
+// does the rest, as for a program that died. recorded as aborted
+static int commander_stop(connection_t *c, char *args) {
+    server_t *server = c->server;
+    char *end;
+    uint64_t test_id = strtoull(args, &end, 10);
+
+    if (*args == '\0' || *end != '\0' || test_id == 0) {
+        return session_printf(c, "err usage: stop TEST\n");
+    }
+
+    for (int i = 0; i < MAX_SOCKET; i++) {
+        connection_t *t = &server->connection[i];
+
+        if (t->fd == -1 || t->ctype != CTYPE_COMMANDER || t->test_id != test_id) {
+            continue;
+        }
+
+        if (t == c) {
+            return session_printf(c, "err this connection's own test: use end\n");
+        }
+
+        if (t->ending) {
+            return session_printf(c, "err already ending\n");
+        }
+
+        printf("test %llu: stopped from outside\n", (unsigned long long)test_id);
+
+        // tell the program why, if it is listening. either call may close t
+        if (session_printf(t, "stopped\n") == OK) {
+            session_finish(t);
+        }
+
+        return session_printf(c, "ok\n");
+    }
+
+    return session_printf(c, "err no such test\n");
 }
 
 static int commander_line(connection_t *c, char *command, char *args) {
@@ -569,6 +692,10 @@ static int commander_line(connection_t *c, char *command, char *args) {
 
     if (strcmp(command, "exec") == 0) {
         return commander_exec(c, args);
+    }
+
+    if (strcmp(command, "stop") == 0) {
+        return commander_stop(c, args);
     }
 
     return session_printf(c, "err unknown command\n");
@@ -595,7 +722,7 @@ int control_line(connection_t *c, char *line) {
 // agent never connected for, or one that is not reading the last of its output
 void control_timeout(connection_t *c) {
     if (c->finishing) {
-        session_close(c, "not reading the end of its stream");
+        session_close(c, "not reading the last of what it was sent");
     } else if (c->stream) {
         stream_fail(c, "the agent on %s did not open the stream", c->device);
     } else {

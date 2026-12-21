@@ -122,8 +122,8 @@ static void serve(chan_t *ch)
     uint8_t data[NOISE_FRAME_MAX];
     size_t line_len = 0, len;
 
-    snprintf(hello, sizeof hello, "hello version=%s os=%s arch=%s\n", LAB_AGENT_VERSION, platform_os(),
-             platform_arch());
+    snprintf(hello, sizeof hello, "hello version=%s protocol=%d os=%s arch=%s\n", LAB_AGENT_VERSION, LAB_PROTOCOL,
+             platform_os(), platform_arch());
     if (chan_send(ch, hello, strlen(hello)) != CHAN_OK) return;
 
     long long heard = net_now_ms(), next_ping = heard + PING_INTERVAL_MS;
