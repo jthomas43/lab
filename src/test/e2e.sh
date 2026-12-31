@@ -113,7 +113,7 @@ next_pid=$!; pids="$pids $next_pid"
 too_new() { device e2e-next 'd["online"] and d["agent"]["usable"] == "new"'; }
 check "an agent with a protocol the server does not speak is listed as unusable" wait_for 5 too_new
 check "  and the table says so" sh -c "'$lab' devices | grep -q '^e2e-next .*unusable: agent too new'"
-check "  and the agent is told why" grep -q "speaks protocol 99 and the server 1 to 1: upgrade the server" "$tmp/e2e-next.log"
+check "  and the agent is told why" grep -q "speaks protocol 99 and the server 1 to 2: upgrade the server" "$tmp/e2e-next.log"
 not_taken() {
     ! PYTHONPATH=$root/lib python3 -c 'from labclient import Test; Test(["e2e-next"])' 2>"$tmp/next.err" &&
         grep -q "too new for this lab server" "$tmp/next.err"
@@ -121,6 +121,16 @@ not_taken() {
 check "  and no test can take it" not_taken
 check "  and the others are unaffected" device e2e-a 'd["agent"]["usable"] == "ok"'
 kill $next_pid; wait $next_pid 2>/dev/null
+
+# An agent from before terminals: usable, but not for one.
+"$lab" device add e2e-prev --kind other >"$tmp/e2e-prev.key" 2>/dev/null
+"$root/build/lab-agent-prev" connect --id e2e-prev --server "127.0.0.1:$port" --key "$tmp/e2e-prev.key" 2>>"$tmp/e2e-prev.log" &
+prev_pid=$!; pids="$pids $prev_pid"
+check "an agent with an older protocol the server speaks is usable" wait_for 5 device e2e-prev 'd["online"] and d["agent"]["usable"] == "ok"'
+check "  and runs commands" "$lab" exec e2e-prev -- true
+no_terminal() { printf 'exec 0 e2e-prev 00 24x80 xterm\n' | "$ask" "$LAB_SOCKET" | grep -q "too old to run a terminal"; }
+check "  but is not asked for a terminal" no_terminal
+kill $prev_pid; wait $prev_pid 2>/dev/null
 
 # Who may connect.
 "$lab" device rm e2e-rm >/dev/null 2>&1
@@ -168,19 +178,18 @@ check "a line longer than the limit closes the connection" long_line
 check "many requests on one connection" many_requests
 check "an unknown command is refused" unknown_command
 
-# One command on a device: `lab exec` is a test of its own.
+# One command on a device: `lab exec` is part of no test.
+count_tests() { sql "SELECT count(*) FROM test"; }
+before=$(count_tests)
 out=$("$lab" exec e2e-a -- 'echo hello; echo oops >&2; exit 7' 2>"$tmp/exec.err"); code=$?
 check "exec runs a command and passes its output on" test "$out" = hello
 check "  and its stderr, apart" grep -qx oops "$tmp/exec.err"
 check "  and its exit status" test $code = 7
-check "  and is recorded as a failed test of type exec" test "$(sql "SELECT type || ' ' || status FROM test ORDER BY id DESC LIMIT 1")" = "exec failed"
-check "  and the device is free as soon as it returns" free e2e-a
-check "a command that works is recorded as done" "$lab" exec e2e-a -- true
-check "  " test "$(last_test)" = done
+check "  and takes no device and records no test" test "$(count_tests)" = "$before"
 check "exec passes stdin on, and its end" test "$(echo some input | "$lab" exec e2e-a -- cat)" = "some input"
 check "the command starts in the home directory" test "$("$lab" exec e2e-a -- pwd </dev/null)" = "$HOME"
-tagged() { test "$("$lab" exec e2e-a -- 'echo $LAB_TEST_ID' </dev/null)" = "$(sql "SELECT max(id) FROM test")"; }
-check "  with the test's id in its environment" tagged
+tagged() { test "$("$lab" exec e2e-a -- 'echo $LAB_TEST_ID $LAB_DEVICE' </dev/null)" = "0 e2e-a"; }
+check "  tagged with the device, and with no test" tagged
 missing() { "$lab" exec e2e-a -- /no/such/program </dev/null 2>"$tmp/missing.err"; test $? = 127; }
 check "a command that does not exist is status 127" missing
 head -c 3000000 /dev/urandom >"$tmp/blob"
@@ -204,6 +213,72 @@ unknown_device() { "$lab" exec e2e-nope -- true 2>&1 | grep -q "no such device";
 check "exec on an unknown device is refused" unknown_device
 bad_exec() { printf 'exec 1 e2e-a 00\n' | "$ask" "$LAB_SOCKET" | grep -q "e2e-a is not held by test 1"; }
 check "exec in a test that does not hold the device is refused" bad_exec
+bad_test() { printf 'exec x e2e-a 00\n' | "$ask" "$LAB_SOCKET" | grep -q "usage: exec"; }
+check "  and so is a test id that is not a number" bad_test
+exec_offline() { "$lab" exec e2e-off -- true 2>&1 | grep -q "e2e-off is offline"; }
+check "exec on a device whose agent is not connected says so" exec_offline
+
+# `lab sh`: a command on a terminal of its own, driven here through another.
+cat >"$tmp/term.py" <<'EOF2'
+import fcntl, os, pty, select, struct, sys, termios, time
+
+lab, device, how = sys.argv[1:4]
+
+def size(fd, rows, cols):
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+pid, fd = pty.fork()
+if pid == 0:
+    size(0, 30, 100)
+    os.environ["TERM"] = "vt100"
+    os.execv(lab, [lab, "sh", device, "--", "sh"])
+seen = b""
+
+def expect(text):
+    global seen
+    end = time.monotonic() + 10
+    while text not in seen:
+        left = end - time.monotonic()
+        if left <= 0 or not select.select([fd], [], [], left)[0]:
+            sys.exit(f"no {text!r} in {seen!r}")
+        try:
+            seen += os.read(fd, 4096)
+        except OSError:
+            sys.exit(f"closed before {text!r}: {seen!r}")
+    seen = seen.split(text, 1)[1]
+
+def status():
+    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+
+expect(b"$ ")
+os.write(fd, b"tty; stty size; echo $TERM-$((6*7))\n")
+expect(b"/dev/pts/"); expect(b"30 100"); expect(b"vt100-42")
+if how == "leave":
+    os.write(fd, b"sleep 53\n")
+    time.sleep(0.5)
+    os.write(fd, b"~.")
+    sys.exit(0 if status() == 255 else 1)
+size(fd, 41, 121)
+time.sleep(0.5)
+os.write(fd, b"stty size\n")
+expect(b"41 121")
+os.write(fd, b"sleep 52\n")
+time.sleep(0.5)
+os.write(fd, b"\x03")
+os.write(fd, b"echo back-$((1+1))\n")
+expect(b"back-2")
+os.write(fd, b"sleep 54 &\nexit 3\n")
+sys.exit(0 if status() == 3 else 1)
+EOF2
+terminal() { python3 "$tmp/term.py" "$lab" e2e-a "$1" 2>>"$tmp/term.err"; }
+check "sh runs a shell on a terminal: its size, TERM, a resize, ^C and its status" terminal use
+check "  and what the shell left running is killed" wait_for 5 sh -c '! pgrep -f "^sleep 54$"'
+check "  and ~. leaves" terminal leave
+check "  killing what was running" wait_for 5 sh -c '! pgrep -f "^sleep 53$"'
+no_tty() { "$lab" sh e2e-a </dev/null 2>&1 | grep -q "needs a terminal"; }
+check "  and without a terminal here it says so" no_tty
+bad_size() { printf 'exec 0 e2e-a 00 24 xterm\n' | "$ask" "$LAB_SOCKET" | grep -q "usage: exec"; }
+check "  and a size that is not ROWSxCOLS is refused" bad_size
 
 # A test program: a connection that takes devices and runs commands on them.
 prelude="import os, sys, time
@@ -263,16 +338,20 @@ check "a running test holds its device" wait_for 5 held e2e-a
 holding_id=$(sql "SELECT max(id) FROM test")
 shown() { "$lab" devices | grep "^e2e-a " | grep -q "tester (test $holding_id)"; }
 check "  and \`lab devices\` says who holds it" shown
-busy_device() { "$lab" exec e2e-a -- true 2>"$tmp/busy.err"; test $? = 3 && grep -q "device e2e-a is held by tester" "$tmp/busy.err"; }
-busy_network() { "$lab" exec e2e-b -- true 2>"$tmp/busy.err"; test $? = 3 && grep -q "network e2e-net is held by tester" "$tmp/busy.err"; }
-other_network() { "$lab" exec e2e-c -- true; }
+take() { py '
+try: Test([sys.argv[1]], wait=0).end()
+except Busy as e: sys.exit(print(e, file=sys.stderr) or 3)' "$1" 2>"$tmp/busy.err"; }
+busy_device() { take e2e-a; test $? = 3 && grep -q "device e2e-a is held by tester" "$tmp/busy.err"; }
+busy_network() { take e2e-b; test $? = 3 && grep -q "network e2e-net is held by tester" "$tmp/busy.err"; }
+other_network() { take e2e-c; }
+outside() { test "$("$lab" exec e2e-a -- 'echo $LAB_TEST_ID' </dev/null)" = 0 && held e2e-a; }
 offline() { py 'Test(["e2e-c", "e2e-off"])' 2>"$tmp/offline.err"; test $? != 0 && grep -q "offline: e2e-off" "$tmp/offline.err"; }
-count_tests() { sql "SELECT count(*) FROM test"; }
 before=$(count_tests)
 check "  and another test cannot take the device" busy_device
 check "  nor a device on the same network" busy_network
 check "  and a refused test leaves no record" test "$(count_tests)" = "$before"
 check "  but a device on another network is free to use" other_network
+check "  and exec outside the test still runs on the held device" outside
 check "a test is refused a device whose agent is not connected" offline
 inside() { test "$(LAB_TEST_ID=$holding_id "$lab" exec e2e-a -- 'echo $LAB_TEST_ID' </dev/null)" = "$holding_id"; }
 check "with LAB_TEST_ID set, exec runs inside that test" inside
@@ -282,12 +361,17 @@ rm_refused() { "$lab" device rm e2e-a 2>"$tmp/rm.err"; test $? = 3 && grep -q "i
 check "a held device cannot be removed" rm_refused
 
 # The test program dies without a word: the connection closing is the release.
+"$lab" exec e2e-a -- sleep 41 </dev/null & outsider=$!
+wait_for 5 pgrep -f "^sleep 41$"
 kill -9 $holding; wait $holding 2>/dev/null
 check "a killed test's device is freed" wait_for 5 free e2e-a
 holding_test() { test "$(sql "SELECT status FROM test WHERE type = 'holding'")" = aborted; }
 orphan_killed() { ! pgrep -f "^sleep 31$"; }
 check "  and the test is recorded as aborted" holding_test
 check "  and the command it was running is killed" wait_for 5 orphan_killed
+check "  but not a command started outside the test" pgrep -f "^sleep 41$"
+kill $outsider; wait $outsider 2>/dev/null
+check "  which is killed when its own \`lab exec\` is" wait_for 5 sh -c '! pgrep -f "^sleep 41$"'
 right_away() { py 'with Test(["e2e-a"]) as t: pass'; }
 py_bg 'Test(["e2e-a"]).run("e2e-a", "sleep 32")' /dev/null; dying=$bg
 wait_for 5 held e2e-a; kill -9 $dying; wait $dying 2>/dev/null

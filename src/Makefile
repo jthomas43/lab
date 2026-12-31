@@ -65,7 +65,12 @@ server:
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(LDFLAGS) -DLAB_PROTOCOL=99 -o $@ $(AGENT_SRC)
 
-test: all ../build/noise_test ../build/lab-agent-next
+# And one from before the newest protocol.
+../build/lab-agent-prev: $(AGENT_DEPS)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(LDFLAGS) -DLAB_PROTOCOL=1 -o $@ $(AGENT_SRC)
+
+test: all ../build/noise_test ../build/lab-agent-next ../build/lab-agent-prev
 	$(MAKE) -C server debug
 	../build/noise_test
 	test/e2e.sh

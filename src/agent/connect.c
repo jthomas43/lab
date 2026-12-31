@@ -17,7 +17,7 @@
  *   sweep TEST    the test is over: kill whatever it started here, then
  *                 answer "swept TEST". The server gives the device to nobody
  *                 else until it has that answer.
- *   open STREAM TEST HEX
+ *   open STREAM TEST HEX [ROWSxCOLS TERM]
  *                 run a command for the test. A new process does that, on a
  *                 connection of its own: see stream.c.
  */
@@ -89,14 +89,15 @@ static void kill_everything(void)
 static int open_stream(chan_t *ch, char *args)
 {
     char *stream = strtok(args, " "), *test = strtok(NULL, " "), *hex = strtok(NULL, " ");
+    char *size = strtok(NULL, " "), *term = strtok(NULL, " "); /* both or neither: a terminal */
     if (!stream || !test || !hex || strspn(stream, "0123456789") != strlen(stream) ||
-        strspn(test, "0123456789") != strlen(test)) {
+        strspn(test, "0123456789") != strlen(test) || (size && !term)) {
         logmsg("ignoring a malformed open");
         return 1;
     }
     char *argv[] = {"--id",   (char *)agent_id, "--server", (char *)agent_server, "--key",
-                    (char *)agent_key_path, stream, test, hex, NULL};
-    if (!stream_spawn(ch, 9, argv)) logmsg("could not start a process for stream %s", stream);
+                    (char *)agent_key_path, stream, test, hex, size, term, NULL};
+    if (!stream_spawn(ch, size ? 11 : 9, argv)) logmsg("could not start a process for stream %s", stream);
     return 1;
 }
 

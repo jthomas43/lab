@@ -9,9 +9,10 @@ runs: see lib/labclient.py, and tests/ for examples. Taking the devices,
 running commands on them and cleaning up afterwards all happen on that
 connection, so a test that dies in any way frees its devices.
 
-`lab exec`, `lab push` and `lab pull` are for use by hand. On their own they
-are each a test of one command. With LAB_TEST_ID set they act inside that
-running test instead, on a device it holds.
+`lab exec`, `lab sh`, `lab push` and `lab pull` are for use by hand. On their own they
+are part of no test: they take nothing, are not recorded, and work on a
+device whether or not a test is using it. With LAB_TEST_ID set they act
+inside that running test instead, on a device it holds.
 
 Environment:
   LAB_DB          path to the SQLite database (default: lab.db next to bin/)
@@ -34,12 +35,15 @@ import json
 import os
 import re
 import secrets
+import select
 import shlex
 import signal
 import sqlite3
 import sys
+import termios
 import threading
 import time
+import tty
 
 SELF = os.path.realpath(__file__)
 ROOT = os.path.dirname(os.path.dirname(SELF))
@@ -449,12 +453,14 @@ def cmd_test_list(args):
 
 
 class Inside:
-    """The running test named by LAB_TEST_ID, for one command on one of its devices."""
+    """What a single-device command acts under: the running test named by
+    LAB_TEST_ID, or with test 0 no test at all."""
 
     def __init__(self, test_id):
-        self.id, self.lost = test_id, []
-        row = open_db().execute("SELECT dir FROM test WHERE id = ?", (test_id,)).fetchone()
-        self.dir = row["dir"] if row else None
+        self.id, self.lost, self.stopped, self.dir = test_id, [], None, None
+        if test_id:
+            row = open_db().execute("SELECT dir FROM test WHERE id = ?", (test_id,)).fetchone()
+            self.dir = row["dir"] if row else None
 
     def check(self):
         pass
@@ -467,39 +473,21 @@ class Inside:
     pull = labclient.Test.pull
 
 
-@contextlib.contextmanager
-def device_test(device_id, test_type):
-    """The test a single-device command acts under.
+def on_device(device_id):
+    """Where a single-device command runs.
 
-    With LAB_TEST_ID set that is the named test, which must hold the device.
-    Otherwise the device and its networks are taken for just this command: a
-    test of type `test_type`, ended on the way out.
+    With LAB_TEST_ID set that is inside the named test, which must hold the
+    device. Otherwise it is outside any test: nothing is taken or recorded,
+    and the device may be in use by a test at the time.
     """
     inside = os.environ.get("LAB_TEST_ID")
     if inside:
         if not inside.isdigit():
             raise LabError(f"bad LAB_TEST_ID: {inside!r}", 2)
-        yield Inside(int(inside))
-        return
+        return Inside(int(inside))
     if not open_db().execute("SELECT 1 FROM device WHERE id = ?", (device_id,)).fetchone():
         raise LabError(f"no such device: {device_id}")
-    test = labclient.Test([device_id], test_type)
-    set_signals(raise_interrupted)  # so a kill still ends the test properly
-    status = "failed"
-    try:
-        yield test
-        status = getattr(test, "status", "done")  # the body may say how it went
-    except (Interrupted, KeyboardInterrupt):
-        status = "aborted"
-        raise
-    finally:
-        set_signals(signal.SIG_IGN)
-        test.end(status)
-        with contextlib.suppress(OSError):
-            os.rmdir(test.dir)  # unless something was left in it
-        if not os.path.isdir(test.dir):
-            with contextlib.suppress(sqlite3.Error, LabError):
-                open_db().execute("UPDATE test SET dir = NULL WHERE id = ?", (test.id,))
+    return Inside(0)
 
 
 def forward_stdin(command):
@@ -518,52 +506,120 @@ def forward_stdin(command):
 def cmd_exec(args):
     if not args.rest:
         raise LabError("nothing to run: usage: lab exec DEVICE [--timeout SECONDS] -- COMMAND...", 2)
-    with device_test(args.device, "exec") as test:
-        # Like ssh: the words are joined with spaces and run by sh on the device.
-        command = test.spawn(args.device, " ".join(args.rest), stdout=sys.stdout, stderr=sys.stderr)
-        threading.Thread(target=forward_stdin, args=(command,), daemon=True).start()
-        try:
-            code = command.wait(args.timeout)
-        except BaseException:
+    # Like ssh: the words are joined with spaces and run by sh on the device.
+    command = on_device(args.device).spawn(args.device, " ".join(args.rest), stdout=sys.stdout, stderr=sys.stderr)
+    threading.Thread(target=forward_stdin, args=(command,), daemon=True).start()
+    set_signals(raise_interrupted)  # closing the connection is what kills the command
+    try:
+        code = command.wait(args.timeout)
+    finally:
+        set_signals(signal.SIG_IGN)
+        if command.returncode is None:
             command.kill()
-            raise
-        if code is None:
-            command.kill()
-            warn(f"timed out after {args.timeout:g}s on {args.device}")
-            test.status = "aborted"
-            return labclient.EXIT_TIMEOUT
-        if command.error:
-            # Why the command was cut off, if the test itself was ended.
-            why = getattr(test, "stopped", None) or (f"lost {', '.join(test.lost)}" if test.lost else command.error)
-            warn(f"{args.device}: {why}")
-        if code != 0:
-            test.status = "failed"
+    if code is None:
+        warn(f"timed out after {args.timeout:g}s on {args.device}")
+        return labclient.EXIT_TIMEOUT
+    if command.error:
+        warn(f"{args.device}: {command.error}")
     return code
+
+
+def typed(data, state):
+    """What of the bytes typed goes to the device, and whether to leave.
+
+    As with ssh, `~.` at the start of a line leaves: the way out when the
+    device no longer answers. `state` is [at the start of a line, a ~ is held].
+    """
+    out = bytearray()
+    for b in data:
+        if state[1]:
+            state[1] = False
+            if b == ord("."):
+                return bytes(out), True
+            if b != ord("~"):  # ~~ types one ~
+                out.append(ord("~"))
+        elif b == ord("~") and state[0]:
+            state[1] = True
+            continue
+        out.append(b)
+        state[0] = b in b"\r\n"
+    return bytes(out), False
+
+
+def cmd_sh(args):
+    if not (os.isatty(0) and os.isatty(1)):
+        raise LabError("lab sh needs a terminal: `lab exec` runs a command without one", 2)
+
+    def size():
+        s = os.get_terminal_size(1)
+        return s.lines or 24, s.columns or 80
+
+    term = os.environ.get("TERM", "")
+    if not re.fullmatch(r"[A-Za-z0-9._+-]{1,32}", term):
+        term = "dumb"
+    where = on_device(args.device)
+    command = labclient.Exec(
+        where.id,
+        args.device,
+        " ".join(args.rest) or 'exec "${SHELL:-sh}" -l',
+        stdout=sys.stdout,
+        stderr=sys.stdout,
+        terminal=(*size(), term),
+    )
+    # The size changing is a signal: note it, and say so from the loop below.
+    woke_r, woke_w = os.pipe()
+    os.set_blocking(woke_w, False)
+    saved = termios.tcgetattr(0)
+    left = False
+    state = [True, False]
+    try:
+        tty.setraw(0, termios.TCSADRAIN)  # every key goes to the device, ^C included; keep what was typed ahead
+        set_signals(raise_interrupted)
+        signal.signal(signal.SIGWINCH, lambda *_: os.write(woke_w, b"x"))
+        while command.poll() is None and not left:
+            ready = select.select([0, woke_r], [], [], 0.2)[0]
+            if woke_r in ready:
+                os.read(woke_r, 64)
+                command.resize(*size())
+            if 0 in ready:
+                data = os.read(0, 4096)
+                if not data:
+                    break
+                data, left = typed(data, state)
+                if data:
+                    command.send_input(data)
+    finally:
+        signal.signal(signal.SIGWINCH, signal.SIG_DFL)
+        set_signals(signal.SIG_IGN)
+        if command.returncode is None:
+            command.kill()
+        termios.tcsetattr(0, termios.TCSADRAIN, saved)
+    if left or command.error:
+        warn(f"{args.device}: {'left' if left else command.error}")
+        return labclient.EXIT_LOST
+    return command.returncode
 
 
 def cmd_push(args):
     if not os.path.exists(args.local):
         raise LabError(f"no such file or directory: {args.local}")
-    with device_test(args.device, "push") as test:
-        test.push(args.device, args.local, args.remote)
+    on_device(args.device).push(args.device, args.local, args.remote)
     return 0
 
 
 def cmd_pull(args):
-    with device_test(args.device, "pull") as test:
-        local = args.local
-        if local is None:
-            if not test.dir:
-                raise LabError("this test has no directory: say where to put the file")
-            local = os.path.join(test.dir, args.device)
-            os.makedirs(local, exist_ok=True)
-        try:
-            path = test.pull(args.device, args.remote, local)
-        except LabError:
-            if args.local is None:
-                with contextlib.suppress(OSError):
-                    os.rmdir(local)  # nothing arrived: do not leave an empty directory
-            raise
+    where = on_device(args.device)
+    local = args.local
+    if local is None and where.dir:
+        local = os.path.join(where.dir, args.device)
+        os.makedirs(local, exist_ok=True)
+    try:
+        path = where.pull(args.device, args.remote, local or ".")
+    except LabError:
+        if args.local is None and where.dir:
+            with contextlib.suppress(OSError):
+                os.rmdir(local)  # nothing arrived: do not leave an empty directory
+        raise
     if args.local is None:
         print(path)
     return 0
@@ -574,8 +630,7 @@ def cmd_pull(args):
 
 def agent_output(device_id, argv):
     """Have the device's agent run one of its own commands. Returns (exit status, stdout)."""
-    with device_test(device_id, "probe") as test:
-        code, out = test.run(device_id, ["lab-agent"] + argv, timeout=60)
+    code, out = on_device(device_id).run(device_id, ["lab-agent"] + argv, timeout=60)
     return code, out.decode(errors="replace")
 
 
@@ -883,12 +938,25 @@ def build_parser():
         usage="lab exec DEVICE [--timeout SECONDS] -- COMMAND...",
         description="Run COMMAND on the device with sh, in the home directory of the user its "
         "agent runs as, passing through stdin, stdout, stderr and the exit status. The command "
-        "and everything it started are killed when this returns. On its own this is a test of "
-        "one command and takes the device for it. With LAB_TEST_ID set it runs inside that test.",
+        "and everything it started are killed when this returns. On its own it is part of no "
+        "test and runs whether or not the device is in use: mind what it does to a test that is "
+        "measuring. With LAB_TEST_ID set it runs inside that test.",
     )
     p.add_argument("device", metavar="DEVICE")
     p.add_argument("--timeout", type=float, metavar="SECONDS", help="kill the command and exit 124 after this long")
     p.set_defaults(func=cmd_exec, takes_rest=True)
+
+    p = sub.add_parser(
+        "sh",
+        help="a shell on a device, in this terminal",
+        usage="lab sh DEVICE [-- COMMAND...]",
+        description="Open a terminal on the device and run the login shell of the user its agent "
+        "runs as, or COMMAND, in it. Like `lab exec` it is part of no test unless LAB_TEST_ID is "
+        "set. Type ~. at the start of a line to leave when the device does not answer. Linux and "
+        "Android only.",
+    )
+    p.add_argument("device", metavar="DEVICE")
+    p.set_defaults(func=cmd_sh, takes_rest=True)
 
     p = sub.add_parser("push", help="copy a file to a device")
     p.add_argument("device", metavar="DEVICE")
@@ -899,7 +967,7 @@ def build_parser():
     p = sub.add_parser("pull", help="copy a file back from a device")
     p.add_argument("device", metavar="DEVICE")
     p.add_argument("remote", metavar="REMOTE")
-    p.add_argument("local", metavar="LOCAL", nargs="?", help="default: <test dir>/<device>/")
+    p.add_argument("local", metavar="LOCAL", nargs="?", help="default: the current directory, or inside a test <test dir>/<device>/")
     p.set_defaults(func=cmd_pull)
 
     def network_commands(p):

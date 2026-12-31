@@ -129,7 +129,11 @@ One command on one device:
 bin/lab exec DEVICE -- uname -a
 bin/lab push DEVICE LOCAL REMOTE
 bin/lab pull DEVICE REMOTE
+bin/lab sh DEVICE            # a shell in this terminal (Linux and Android); ~. leaves
 ```
+
+These are part of no test: they take nothing, are not recorded, and work on
+a device while a test is using it.
 
 TODO: what "busy" means (a test holds its devices and their networks until
 it ends), exit statuses.

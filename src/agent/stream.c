@@ -78,13 +78,14 @@ int stream_main(int argc, char **argv)
     }
     struct sockaddr_in addr;
     uint8_t key[NOISE_KEY_SIZE];
-    if (!id || !server || !key_path || argc - i != 3 || !chan_parse_addr(server, &addr) ||
+    if (!id || !server || !key_path || (argc - i != 3 && argc - i != 5) || !chan_parse_addr(server, &addr) ||
         !chan_load_key(key_path, key)) {
-        fprintf(stderr, "usage: lab-agent stream --id ID --server ADDRESS:PORT --key FILE STREAM TEST HEX\n"
+        fprintf(stderr, "usage: lab-agent stream --id ID --server ADDRESS:PORT --key FILE STREAM TEST HEX [ROWSxCOLS TERM]\n"
                         "(started by `lab-agent connect`, not by hand)\n");
         return 2;
     }
     const char *stream = argv[i], *test = argv[i + 1], *hex = argv[i + 2];
+    const char *size = argc - i == 5 ? argv[i + 3] : NULL, *term = argc - i == 5 ? argv[i + 4] : NULL;
 
     static chan_t ch;
     char line[64];
@@ -104,5 +105,5 @@ int stream_main(int argc, char **argv)
         stream_end(&ch, 126);
         return 1;
     }
-    return stream_run(&ch, id, test, stream, cmd);
+    return stream_run(&ch, id, test, stream, cmd, size, term);
 }

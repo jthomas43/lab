@@ -46,7 +46,7 @@ EXIT_TIMEOUT = 124
 EXIT_LOST = 255
 
 # The first byte of a stream's frame.
-DATA, STDOUT, STDERR, EXIT, FAILED = 0, 1, 2, 3, 4
+DATA, STDOUT, STDERR, EXIT, FAILED, RESIZE = 0, 1, 2, 3, 4, 5
 
 
 class LabError(Exception):
@@ -231,6 +231,10 @@ class Exec:
     With no `stdout` the output is kept in `self.output`; with no `stderr` it
     goes to this process's stderr; `stderr=Exec.STDOUT` puts it with stdout.
 
+    `terminal` is (rows, columns, TERM) to run the command on a terminal of
+    its own on the device: its output then all arrives as stdout, input is
+    what is typed, and resize() says when the size changes. Not on Windows.
+
     The command is killed if this process dies, the test ends, or kill() is
     called. `returncode` is its exit status once it has ended: 255 with
     `error` set if it ended some other way than by exiting.
@@ -238,7 +242,7 @@ class Exec:
 
     STDOUT = object()
 
-    def __init__(self, test_id, device, command, stdout=None, stderr=None):
+    def __init__(self, test_id, device, command, stdout=None, stderr=None, terminal=None):
         argv = ["sh", "-c", command] if isinstance(command, str) else list(command)
         packed = b"\0".join(os.fsencode(a) for a in argv)
         if not argv or len(packed) > COMMAND_MAX:
@@ -256,7 +260,8 @@ class Exec:
             self._out = _sink(stdout)
         self._err = self._out if stderr is Exec.STDOUT else _sink(sys.stderr if stderr is None else stderr)
         self._conn = Connection()
-        self._conn.send(f"exec {test_id} {device} {packed.hex()}")
+        on = " {}x{} {}".format(*terminal) if terminal else ""
+        self._conn.send(f"exec {test_id} {device} {packed.hex()}{on}")
         threading.Thread(target=self._read, daemon=True).start()
 
     def _keep(self, data):
@@ -303,6 +308,11 @@ class Exec:
                 self._conn.send_frame(bytes([DATA]) + data[i : i + DATA_MAX])
         except LabError:
             pass  # it has ended, and how is in returncode
+
+    def resize(self, rows, columns):
+        """Tell a command on a terminal the terminal's new size."""
+        with contextlib.suppress(LabError):
+            self._conn.send_frame(bytes([RESIZE]) + f"{rows}x{columns}".encode())
 
     def close_input(self):
         with contextlib.suppress(LabError):

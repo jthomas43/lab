@@ -48,7 +48,8 @@
 // LAB_PROTOCOL in ../agent/agent.h. an agent outside the range stays
 // connected and listed, but no test can take it
 #define PROTOCOL_MIN 1
-#define PROTOCOL_MAX 1
+#define PROTOCOL_MAX 2
+#define PROTOCOL_TERMINAL 2 // the first with a command on a terminal
 // how long a test may hold its devices unless its `take` says otherwise, and
 // the most it may ask for
 #define TEST_LIMIT_S 1800

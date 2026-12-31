@@ -42,15 +42,20 @@
 // streams. a command on a device gets two connections of its own, which the
 // server joins:
 //
-//   commander -> server  exec TEST DEVICE HEX    on a new connection. HEX is the
-//                                                command's arguments joined by NUL bytes
-//   server -> agent      open STREAM TEST HEX    on the agent's control connection
+//   commander -> server  exec TEST DEVICE HEX [ROWSxCOLS TERM]
+//                                                on a new connection. HEX is the
+//                                                command's arguments joined by NUL bytes.
+//                                                with a size, the command runs on a
+//                                                terminal of that size and kind
+//   server -> agent      open STREAM TEST HEX [ROWSxCOLS TERM]
+//                                                on the agent's control connection
 //   agent -> server      stream STREAM           on a new connection
 //
 // after its one line each of the two sends frames, not lines, and the server
 // passes them to the other unread. the first byte of a frame says what it is:
 //
 //   commander -> agent   0 DATA     the command's stdin, and with no data its end
+//                        5 ROWSxCOLS  the terminal's new size
 //   agent -> commander   0          nothing: the connection is alive
 //                        1 DATA     stdout
 //                        2 DATA     stderr
@@ -60,6 +65,11 @@
 // closing either connection closes the other, and the agent kills the
 // command if it was still running. any connection on the unix socket may
 // exec in any running test: the socket's permissions are the only gate.
+//
+// TEST 0 is no test: the command runs on any connected device, held or not,
+// for as long as the commander's connection lasts. the end of a test on the
+// device does not touch it; the device losing the server kills it, like
+// everything else the agent started.
 //
 // a test is the commander's connection, from `take` until it closes, and a
 // held device is its agent's connection on that test's list.
@@ -209,6 +219,14 @@ static void close_streams(server_t *server, uint64_t test_id, const char *device
 
 static connection_t *find_agent(server_t *server, const char *id);
 
+// ROWSxCOLS
+static int is_size(const char *s) {
+    size_t rows = strspn(s, "0123456789");
+    size_t cols = s[rows] == 'x' ? strspn(s + rows + 1, "0123456789") : 0;
+
+    return rows >= 1 && rows <= 4 && cols >= 1 && cols <= 4 && s[rows + 1 + cols] == 0;
+}
+
 static int commander_exec(connection_t *c, char *args) {
     server_t *server = c->server;
 
@@ -219,13 +237,16 @@ static int commander_exec(connection_t *c, char *args) {
     char *test = strtok(args, " ");
     char *device = strtok(NULL, " ");
     char *hex = strtok(NULL, " ");
+    char *size = strtok(NULL, " ");
+    char *term = strtok(NULL, " ");
     size_t len = hex ? strlen(hex) : 0;
 
     // from here on the commander reads frames, so errors are frames too
     c->stream = 1;
 
-    if (!test || !is_name(device) || len == 0 || strtok(NULL, " ")) {
-        stream_fail(c, "usage: exec TEST DEVICE HEX");
+    if (!test || !*test || strspn(test, "0123456789") != strlen(test) || !is_name(device) || len == 0 ||
+        (size && (!term || !is_size(size) || !is_name(term))) || strtok(NULL, " ")) {
+        stream_fail(c, "usage: exec TEST DEVICE HEX [ROWSxCOLS TERM]");
         return ERR;
     }
 
@@ -237,8 +258,31 @@ static int commander_exec(connection_t *c, char *args) {
     uint64_t test_id = strtoull(test, NULL, 10);
     connection_t *a = find_agent(server, device);
 
-    if (test_id == 0 || a == NULL || a->owner == NULL || a->owner->test_id != test_id || a->owner->ending) {
+    if (test_id == 0) {
+        // no test: a command for any connected device, whoever holds it. it
+        // takes nothing, so nothing is released when it ends, and the end of
+        // a test on the device leaves it running
+        if (a == NULL) {
+            stream_fail(c, "%s is offline", device);
+            return ERR;
+        }
+
+        if (strcmp(usable(a), "ok") != 0) {
+            stream_fail(c, "the agent on %s is too %s for this server", device, usable(a));
+            return ERR;
+        }
+
+        if (a->owner) {
+            printf("test %llu: a command outside the test was started on %s\n", (unsigned long long)a->owner->test_id,
+                   device);
+        }
+    } else if (a == NULL || a->owner == NULL || a->owner->test_id != test_id || a->owner->ending) {
         stream_fail(c, "%s is not held by test %s", device, test);
+        return ERR;
+    }
+
+    if (size && a->protocol < PROTOCOL_TERMINAL) {
+        stream_fail(c, "the agent on %s is too old to run a terminal: upgrade it", device);
         return ERR;
     }
 
@@ -248,7 +292,8 @@ static int commander_exec(connection_t *c, char *args) {
     timer_start(c->write, STREAM_OPEN_TIMEOUT_MS);
 
     // if the agent cannot be told it is closed, and this stream with it
-    session_printf(a, "open %llu %llu %s\n", (unsigned long long)c->stream_id, (unsigned long long)test_id, hex);
+    session_printf(a, "open %llu %llu %s%s%s%s%s\n", (unsigned long long)c->stream_id, (unsigned long long)test_id, hex,
+                   size ? " " : "", size ? size : "", size ? " " : "", size ? term : "");
 
     return c->fd == -1 || c->finishing ? ERR : OK;
 }

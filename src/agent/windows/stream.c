@@ -88,10 +88,18 @@ static int fail(chan_t *ch, const char *what, DWORD err, int status)
     return 1;
 }
 
-int stream_run(chan_t *ch, const char *device, const char *test, const char *stream, char **cmd)
+int stream_run(chan_t *ch, const char *device, const char *test, const char *stream, char **cmd, const char *size,
+               const char *term)
 {
     chan = ch;
     InitializeCriticalSection(&sending);
+
+    (void)term;
+    if (size) {
+        stream_message(ch, "lab-agent: no terminal on Windows: use `lab exec`\n");
+        stream_end(ch, 126);
+        return 1;
+    }
 
     /* The command must not inherit the connection, or it would keep it open. */
     SetHandleInformation((HANDLE)(SOCKET)ch->fd, HANDLE_FLAG_INHERIT, 0);

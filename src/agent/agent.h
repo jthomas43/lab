@@ -14,7 +14,7 @@
  * skips) does not count. hello, ping and pong never change, so that a server
  * can always see an agent it cannot use, and say so. */
 #ifndef LAB_PROTOCOL
-#define LAB_PROTOCOL 1
+#define LAB_PROTOCOL 2 /* 2: a command on a terminal, and STREAM_RESIZE */
 #endif
 
 int agent_main(int argc, char **argv); /* any command, as from the command line */
@@ -29,6 +29,7 @@ int kill_main(int argc, char **argv);
 #define STREAM_STDOUT 1
 #define STREAM_STDERR 2
 #define STREAM_EXIT 3
+#define STREAM_RESIZE 5 /* 4 is the server's */
 #define STREAM_DATA_MAX (NOISE_FRAME_MAX - 1)
 
 /* One frame of a stream. CHAN_OK or CHAN_CLOSED. */
@@ -44,7 +45,10 @@ void stream_end(chan_t *ch, int status);
 int stream_spawn(const chan_t *control, int argc, char **argv);
 /* Run cmd with its input and output on the stream, until it exits or the
  * connection closes. Returns the stream process's own exit status. */
-int stream_run(chan_t *ch, const char *device, const char *test, const char *stream, char **cmd);
+/* `size` is ROWSxCOLS to run the command on a terminal of that size, with
+ * `term` as its TERM; NULL for pipes. */
+int stream_run(chan_t *ch, const char *device, const char *test, const char *stream, char **cmd, const char *size,
+               const char *term);
 
 /* Hex of "arg0 NUL arg1 NUL ... argN" -> NULL-terminated argv, or NULL if malformed. */
 char **decode_argv(const char *hex);
